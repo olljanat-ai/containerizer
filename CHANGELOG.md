@@ -8,6 +8,22 @@ yourself: a tag push starts the release too). Each release publishes the applian
 release (X.Y.Z, Z > 0) must not change the OS image (`appliance/`, `monitoring/`) since X.Y.0: appliances install
 it as an app update, without an OS upgrade. OS changes go into a minor or major release.
 
+## 0.54.9 (2026-11-29)
+
+- **New: failure classes.** *Admin → Bug reports* has a section that groups every component whose build or run
+  failed in its application's latest scan by what failed (the first compiler, NuGet, MSBuild or TypeScript error
+  code, npm's error code, the exception a run died of, or the first error line without its paths, names and
+  numbers) and counts the applications and components of each class, the most applications first. **Flag all**
+  makes a labelled bug report of every component of a class that has none, **Ignore** (with a note) takes a class
+  off the list and **Watch again** brings it back. The export carries the classes with their counts
+  (`failure_classes`). What a person decided about a class is in `cz.FailureClass` (schema 67).
+- **New: keep trying.** A bug report try can be a row of up to 2, 3, 5 or 8 tries: after a try that still fails
+  the next one starts by itself, from the best state so far and told what the earlier tries changed. The row ends
+  when the component builds and runs, at the number of tries chosen, when two tries in a row end with the same
+  failure, or when the LLM finds nothing to change; each try shows which try of the row it is and why the row
+  ended. **Stop the waiting or running tries** on a report ends its tries, and resolving or closing a report does
+  the same.
+
 ## 0.54.8 (2026-11-27)
 
 - **Changed: system prompts are replaced per bug report try, not for the whole appliance.** 0.54.7's *System

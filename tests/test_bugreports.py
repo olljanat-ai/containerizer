@@ -626,3 +626,258 @@ def test_settled_reports_are_resolved_when_the_page_opens():
     ups = adm.conn.sql(r"SET Status = N'resolved', StatusNote = %s")
     assert [p for _, p in ups] == [(br.AUTO_NOTE, 5)]                            # only the one with a five-star try
     assert "StatusNote IS NULL" in adm.conn.sql(r"JOIN cz.vSandboxLatest")[0][0] and "a.Rating = 'A'" in adm.conn.sql(r"JOIN cz.vSandboxLatest")[0][0]
+
+
+# --------------------------------------------------------------------------- keep trying
+
+def test_keep_trying_queues_the_next_try_until_it_helps_or_stalls(tmp_path, monkeypatch):
+    from containerizer import refactor as rf
+    from containerizer import verify as vf
+    monkeypatch.setenv(rf.WORK_ENV, str(tmp_path / "scratch"))
+    monkeypatch.setattr(vf, "_run", lambda *a, **k: None)
+    source, commit = _source(tmp_path)
+    pl = {"bug_id": 3, "app": "shop", "component": "Web", "project": "src/Web/Web.csproj", "source": source, "commit": commit,
+          "hint": "it needs libgdiplus", "flagged_status": "build-failed", "parent": None, "base": None,
+          "auto": {"n": 1, "of": 3, "tried": [], "fail": "", "same": 0}}
+    job = {"JobId": 9, "App": "shop", "Repository": "shop", "ApplicationId": 7, "AssessmentId": 70, "Component": "Web"}
+    queued, prompts = [], []
+
+    class Queue:
+        def add(self, j):
+            queued.append(j)
+            return 40 + len(queued)
+
+    def ask(prompt, schema, system=None):
+        prompts.append(prompt)
+        return {"diagnosis": "GDI+ is missing; the patch installs it.", "fix_json": json.dumps({"add_packages": ["libgdiplus"]})}
+    seen = {"patches": []}
+    # try 1 gets further (the build passes, the run fails): the next try goes on from it, told what was tried
+    out = br.try_handler({**job, "Payload": pl}, ask=ask, verify=_fake_verify(seen, "build-failed", "run-failed"), queue=Queue())
+    auto = out["result"]["auto"]
+    assert auto == {"n": 1, "of": 3, "next_job": 41} and "try 1 of 3, next: #41" in out["summary"]
+    nxt = queued[0]
+    assert nxt["Kind"] == "bugtry" and nxt["RequestedBy"] == "keep trying: after #9" and nxt["ProjectPath"] is None
+    p2 = nxt["Payload"]
+    assert p2["parent"] == 9 and p2["base"]["status"] == "run-failed" and p2["base"]["plan_patch"] == {"add_packages": ["libgdiplus"]}
+    assert p2["auto"]["n"] == 2 and p2["auto"]["same"] == 1 and p2["hint"] == pl["hint"]
+    assert p2["auto"]["tried"][0]["job"] == 9 and "Got further" in p2["auto"]["tried"][0]["result"]
+    # try 2 ends with the same failure as try 1: two in a row, the row stops; its prompt named the earlier change
+    out = br.try_handler({**job, "JobId": 41, "Payload": p2}, ask=ask,
+                         verify=_fake_verify(seen, "run-failed", "run-failed"), queue=Queue())
+    assert out["result"]["auto"] == {"n": 2, "of": 3, "stopped": "2 tries in a row ended with the same failure"}
+    assert "Earlier tries already made these changes" in prompts[-1] and "GDI+ is missing" in prompts[-1].split("Earlier tries")[1]
+    assert "Earlier tries" not in prompts[0] and len(queued) == 1
+    # a try that does not get further: the next one starts from where this one started, not from its changes
+    out = br.try_handler({**job, "Payload": pl}, ask=ask, verify=_fake_verify(seen, "build-failed", "build-failed"), queue=Queue())
+    p2 = queued[-1]["Payload"]
+    assert out["result"]["auto"]["next_job"] and p2["parent"] is None and p2["base"] is None and p2["auto"]["n"] == 2
+    # it helps: done; the number of tries is the limit; nothing to try ends it; a single try has no row
+    done = br.try_handler({**job, "Payload": pl}, ask=ask, verify=_fake_verify(seen, "build-failed", "ok"), queue=Queue())
+    assert done["result"]["auto"] == {"n": 1, "of": 3, "done": "it builds and runs"}
+    last = {**pl, "auto": {"n": 3, "of": 3, "tried": [], "fail": "", "same": 0}}
+    out = br.try_handler({**job, "Payload": last}, ask=ask, verify=_fake_verify(seen, "build-failed", "run-failed"), queue=Queue())
+    assert out["result"]["auto"]["stopped"] == "3 tries: the number you chose"
+    none = br.try_handler({**job, "Payload": pl}, ask=lambda p, s, y=None: {"diagnosis": "x", "fix_json": "{}"},
+                          verify=_fake_verify(seen, "build-failed", "ok"), queue=Queue())
+    assert none["result"]["auto"]["stopped"] == "the LLM found no change to try"
+    n = len(queued)
+    one = br.try_handler({**job, "Payload": {k: v for k, v in pl.items() if k != "auto"}}, ask=ask,
+                         verify=_fake_verify(seen, "build-failed", "run-failed"), queue=Queue())
+    assert "auto" not in one["result"] and len(queued) == n
+    assert br.auto_next({**job, "Payload": pl}, {"outcome": "further", "score": 2, "before": {"status": "build-failed"}})["stopped"] \
+        == "no results database to queue the next try in"
+
+
+def test_keep_trying_on_the_page_and_stopping():
+    pytest.importorskip("jwt")
+    from test_refactor import _get, _post
+    from test_refactor import adm as adm_fixture
+    adm = adm_fixture.__wrapped__()
+    rows = [{"BugId": 3, "ApplicationId": 7, "ComponentId": 5, "App": "shop", "Component": "Api", "VerifyStatus": "run-failed",
+             "Status": "open", "Note": None, "CreatedBy": "john.doe@example.com", "CreatedAt": datetime(2026, 11, 27, 12, 0),
+             "ExportedAt": None, "Bytes": 900}]
+    case = {"application": "shop", "component": {"name": "Api", "project": "src/Api/Api.csproj"},
+            "verification": {"status": "run-failed", "detail": "x"}, "attempts": [], "commit": "a" * 40}
+
+    def job(i, status, auto, result=None):
+        return {"JobId": i, "Status": status, "Error": None, "Note": None, "QueuedAt": datetime(2026, 11, 27, 12, 5),
+                "FinishedAt": None, "RequestedBy": "john.doe@example.com",
+                "Payload": json.dumps({"bug_id": 3, "hint": "the fonts", "auto": auto}),
+                "Result": json.dumps(result) if result else None}
+    jobs = [job(21, "answered", {"n": 1, "of": 3}, {"outcome": "further", "score": 2, "before": {"status": "build-failed"},
+                                                    "after": {"status": "run-failed"}, "auto": {"n": 1, "of": 3, "next_job": 22}}),
+            job(22, "answered", {"n": 2, "of": 3}, {"outcome": "not-helped", "score": 2, "before": {"status": "run-failed"},
+                                                    "after": {"status": "run-failed"},
+                                                    "auto": {"n": 2, "of": 3, "stopped": "2 tries in a row ended with the same failure"}}),
+            job(25, "running", {"n": 1, "of": 5}), job(26, "queued", None)]
+    adm.conn.answers = {r"DATALENGTH\(DataGz\)": rows, r"SELECT Keywords FROM cz.BugReportSettings": [{"Keywords": ""}],
+                        r"WHERE Kind = N'bugtry'": jobs,
+                        r"FROM cz.BugReport b JOIN cz.vApplicationLatest": [
+                            {"BugId": 3, "ApplicationId": 7, "AssessmentId": 70, "App": "shop", "Component": "Api",
+                             "DataGz": gzip.compress(json.dumps(case).encode()), "RepositoryUrl": "https://example.com/r",
+                             "SourcePath": None}],
+                        r"FROM cz.OrgRepository": [{"ScanId": 4, "AppName": "shop"}],
+                        r"EXEC cz.QueueLlmJob": [{"JobId": 31}]}
+    a = adm.sessions.create("a@example.com", "A", True)
+    page = _get(adm, a, "/admin/bugs").body
+    assert "<option value='1'>One try</option>" in page and "<option value='5'>Keep trying: up to 5 tries</option>" in page
+    assert "try 1 of 3</span>" in page and "Keeps trying: the next try is <a href='#try22'>#22</a>" in page
+    assert "Stopped trying: 2 tries in a row ended with the same failure." in page and "try 1 of 5</span>" in page
+    assert "When it still fails, the next try starts by itself." in page
+    assert "action='/admin/bugs/3/stop'" in page and "Stop the 2 waiting or running tries" in page
+    _post(adm, a, "/admin/bugs/3/try", Hint="x", Tries="5")
+    payload = json.loads([p for p in adm.conn.sql(r"EXEC cz.QueueLlmJob")[-1][1] if isinstance(p, str) and p.startswith("{")][-1])
+    assert payload["auto"] == {"n": 1, "of": 5, "tried": [], "fail": "", "same": 0}
+    _post(adm, a, "/admin/bugs/3/try", Hint="y")
+    assert "auto" not in json.loads([p for p in adm.conn.sql(r"EXEC cz.QueueLlmJob")[-1][1] if isinstance(p, str) and p.startswith("{")][-1])
+    # Stop: the waiting try is skipped and the running one is asked to cancel; closing a report stops them too
+    r = _post(adm, a, "/admin/bugs/3/stop")
+    assert r.status in (302, 303) and "Stopped" in dict(r.headers)["Location"]
+    sql, params = adm.conn.sql(r"SET Status = N'skipped'")[-1]
+    assert "JobId IN (25,26)" in sql and "a@example.com" in params[0]
+    assert adm.conn.sql(r"SET CancelRequestedAt")[-1][1] == ("a@example.com",)
+    n = len(adm.conn.sql(r"SET CancelRequestedAt"))
+    _post(adm, a, "/admin/bugs/3/close")
+    assert len(adm.conn.sql(r"SET CancelRequestedAt")) == n + 1
+    op = adm.sessions.create("o@example.com", "O", False, True, True, [])
+    assert _post(adm, op, "/admin/bugs/3/stop").status == 403
+
+
+# --------------------------------------------------------------------------- failure classes
+
+def test_the_class_of_a_failure():
+    from containerizer import failureclasses as fc
+    nu = "Steps tried: build build-failed\nWhy: a package feed\n\n#16 2.1 /src/Hoca/Api/Api.csproj : error NU1301: The local source '/src/x/C:/Program Files' doesn't exist. [/src/Hoca/Api/Api.csproj]"
+    c = fc.classify("build-failed", nu)
+    assert c["key"] == "build:NU1301" and c["stage"] == "build" and c["title"] == "NU1301"
+    assert c["message"] == "The local source '…' doesn't exist." and "Hoca" not in json.dumps(c)
+    # the same code in another application is the same class, whatever it names
+    assert fc.classify("build-failed", "/src/Other/B.csproj : error NU1301: The local source '/y' doesn't exist.")["key"] == c["key"]
+    assert fc.classify("build-failed", "x\nnpm error code ENOTSUP\nnpm error notsup Required: {\"node\":\"24.5.0\"}")["key"] == "build:npm ENOTSUP"
+    assert fc.classify("build-failed", "src/a.ts(3,1): error TS2307: Cannot find module 'x'")["key"] == "build:TS2307"
+    run = fc.classify("run-failed", "Why: x\n\nUnhandled exception. System.DllNotFoundException: Unable to load shared library 'libgdiplus'\n at A.B()")
+    assert run["key"] == "run:System.DllNotFoundException" and run["stage"] == "run" and "'…'" in run["message"]
+    assert fc.classify("run-failed", "Traceback\nModuleNotFoundError: No module named 'x'")["key"] == "run:ModuleNotFoundError"
+    # no code and no exception: the first error line without paths, names and numbers
+    a = fc.classify("build-failed", "#12 3.4 docker: invalid spec: /var/lib/x/y/fs/app-1:/app/d:\\logs: too many colons.\nERROR: failed to solve: x")
+    b = fc.classify("build-failed", "#9 1.1 docker: invalid spec: /var/lib/z/w/fs/app-22:/app/e:\\data: too many colons.")
+    assert a["key"] == b["key"] and a["key"].startswith("build:docker: invalid spec") and len(a["key"]) <= 200
+    assert fc.classify("build-failed", None)["key"] == "build:no log" and fc.classify("run-failed", "it stopped")["key"] == "run:it stopped"
+    assert fc.label_of({"title": "System.DllNotFoundException"}) == "System.DllNotFoundException"
+    assert br.parse_labels(fc.label_of({"title": "docker: invalid spec: <path>:<path>: too many colons."}))[0]
+    assert fc.label_of({"title": "<>"}) == "failure class" and re.fullmatch(r"[0-9a-f]{12}", fc.ident("build:NU1301"))
+
+
+def _failed(i, app, app_id, comp, status, detail):
+    return {"ApplicationId": app_id, "ApplicationName": app, "ComponentId": i, "ComponentName": comp, "VerifyStatus": status,
+            "VerifyDetail": detail}
+
+
+def test_failure_classes_on_the_page_and_managing_them():
+    pytest.importorskip("jwt")
+    from containerizer import failureclasses as fc
+    from test_refactor import _get, _post
+    from test_refactor import adm as adm_fixture
+    adm = adm_fixture.__wrapped__()
+    failed = [_failed(5, "shop", 7, "<Api>", "build-failed", "/src/a.csproj : error NU1301: The local source '/src/contoso' doesn't exist."),
+              _failed(6, "billing", 8, "Web", "build-failed", "/src/b.csproj : error NU1301: Unable to load the service index"),
+              _failed(9, "billing", 8, "Jobs", "build-failed", "/src/c.csproj : error NU1301: Unable to load the service index"),
+              _failed(11, "legacy", 9, "Svc", "run-failed", "Unhandled exception. System.PlatformNotSupportedException: Windows only")]
+    kept = [{"ClassKey": "run:System.PlatformNotSupportedException", "State": "ignored", "Note": "Windows-only services",
+             "UpdatedBy": "john.doe@example.com", "UpdatedAt": datetime(2026, 11, 28, 9, 0)}]
+    adm.conn.answers = {r"FROM cz.vComponentLatest WHERE VerifyStatus IN": failed,
+                        r"SELECT ComponentId, BugId FROM cz.BugReport WHERE Status = N'open'": [{"ComponentId": 6, "BugId": 4}],
+                        r"FROM cz.FailureClass": kept, r"SELECT Keywords FROM cz.BugReportSettings": [{"Keywords": "contoso\nshop"}]}
+    classes = fc.collect(adm.conn)
+    assert [(c["key"], c["applications"], len(c["members"]), c["flagged"], c["state"]) for c in classes] == [
+        ("build:NU1301", 2, 3, 1, "watched"), ("run:System.PlatformNotSupportedException", 1, 1, 0, "ignored")]
+    a = adm.sessions.create("a@example.com", "A", True)
+    page = _get(adm, a, "/admin/bugs").body
+    part = page.split("id='classes'")[1].split("<h2")[0]
+    cid = fc.ident("build:NU1301")
+    assert "<b>NU1301</b>" in part and "Watched (1)" in part and "Ignored (1)" in part and "PlatformNotSupported" not in part
+    assert "&lt;Api&gt;" in part and "report #4" in part and "Flag all (2)" in part and f"action='/admin/bugs/classes/{cid}/flag'" in part
+    assert "<td class='num'>2</td><td class='num'>3</td><td class='num'>1</td>" in part and "value='ignore'>Ignore</button>" in part
+    ign = adm.handle("GET", "/admin/bugs", "classes=ignored", {"Cookie": f"{adm.cookie}={a}"}, b"").body.split("id='classes'")[1].split("<h2")[0]
+    assert "System.PlatformNotSupportedException" in ign and "value='Windows-only services'" in ign and "Watch again" in ign
+    assert "NU1301" not in ign and "Flag all (1)" in ign
+    # Ignore with a note, the note alone, and Watch again
+    r = _post(adm, a, f"/admin/bugs/classes/{cid}/keep", Do="ignore", Note=" the  feed is theirs ")
+    assert r.status in (302, 303) and "Ignored" in dict(r.headers)["Location"]
+    assert adm.conn.sql(r"UPDATE cz.FailureClass")[-1][1] == ("ignored", "the feed is theirs", "a@example.com", "build:NU1301")
+    _post(adm, a, f"/admin/bugs/classes/{cid}/keep", Do="note", Note="x")
+    assert adm.conn.sql(r"UPDATE cz.FailureClass")[-1][1][:2] == (None, "x")
+    other = fc.ident("run:System.PlatformNotSupportedException")
+    r = _post(adm, a, f"/admin/bugs/classes/{other}/keep", Do="watch", View="ignored")
+    assert "classes=ignored" in dict(r.headers)["Location"] and adm.conn.sql(r"UPDATE cz.FailureClass")[-1][1][0] == "watched"
+    assert "no+failed+component" in dict(_post(adm, a, "/admin/bugs/classes/000000000000/keep").headers)["Location"].replace("%20", "+")
+    assert _post(adm, a, "/admin/bugs/classes/zz/keep").status == 404
+    # the export carries the classes, anonymized like the reports
+    data = json.loads(_get(adm, a, "/admin/bugs/export.json").body)
+    top = data["failure_classes"][0]
+    assert (top["class"], top["applications"], top["components"], top["flagged"]) == ("build:NU1301", 2, 3, 1)
+    assert top["members"][0]["message"] == "The local source '…' doesn't exist." and "shop" not in json.dumps(data["failure_classes"])
+    assert data["failure_classes"][1]["state"] == "ignored" and data["failure_classes"][1]["note"] == "Windows-only services"
+    op = adm.sessions.create("o@example.com", "O", False, True, True, [])
+    assert _post(adm, op, f"/admin/bugs/classes/{cid}/flag").status == 403
+
+
+def test_failure_classes_in_sql_server():
+    """Schema 67 with the administrators' real grants: the classes of the latest scans, Flag all (labelled reports),
+    Ignore and Watch again. Needs CONTAINERIZER_TEST_SQL."""
+    from containerizer import failureclasses as fc
+    from containerizer import sqlstore
+    admin_sql = os.environ.get("CONTAINERIZER_TEST_SQL")
+    if not admin_sql:
+        pytest.skip("set CONTAINERIZER_TEST_SQL to run against SQL Server")
+    name = "czfc_" + uuid.uuid4().hex[:8]
+    cs = re.sub(r"(?i)(database|initial\s*catalog)\s*=[^;]*", f"Database={name}", admin_sql)
+    sqlstore.create_database(cs)
+    conn = sqlstore.connect(cs)
+    sqlstore.init_schema(conn)
+    for login, role in (("cz_fc_writer", "writer"), ("cz_fc_admin", "admin")):
+        sqlstore.create_login(conn, login, "Test-Passw0rd!x", role)
+    cur = conn.cursor()
+    for key in ("shop", "billing"):
+        cur.execute("INSERT cz.Application (SourceKey, Name) VALUES (%s, %s)", (key, key))
+    cur.execute("INSERT cz.ApplicationAssessment (ApplicationId, Rating, Score, Confidence, Summary, ToolVersion, SourceCommit) "
+                "SELECT ApplicationId, 'B', 70, 0.9, N'x', N'0.54.9', N'abcdef0123456789' FROM cz.Application")
+    cur.execute("INSERT cz.Component (ApplicationId, ProjectPath, Name) SELECT ApplicationId, N'src/Api/Api.csproj', N'Api' "
+                "FROM cz.Application")
+    cur.execute("INSERT cz.Component (ApplicationId, ProjectPath, Name) SELECT ApplicationId, N'src/Ok/Ok.csproj', N'Ok' "
+                "FROM cz.Application")
+    cur.execute("INSERT cz.ComponentAssessment (AssessmentId, ComponentId, Role, Tier, Verdict, VerdictText, Score, Confidence, "
+                "WindowsContainerOk, VerifyStatus, VerifyDetail) SELECT a.AssessmentId, c.ComponentId, N'web', N'server', "
+                "N'config', N'Needs configuration', 80, 0.9, 0, CASE c.Name WHEN N'Api' THEN N'build-failed' ELSE N'ok' END, "
+                "N'/src/Api/Api.csproj : error NU1301: The local source ''/src/' + c.Name + N''' does not exist.' "
+                "FROM cz.ApplicationAssessment a JOIN cz.Component c ON c.ApplicationId = a.ApplicationId")
+    conn.commit()
+    as_ = lambda login: sqlstore.connect(re.sub(r"(?i)(user id|uid)\s*=[^;]*", f"User Id={login}", cs), "Test-Passw0rd!x")  # noqa: E731
+    adm = as_("cz_fc_admin")
+    classes = fc.collect(adm)
+    assert [(c["key"], c["applications"], len(c["members"]), c["flagged"], c["state"]) for c in classes] == [("build:NU1301", 2, 2, 0, "watched")]
+    assert fc.flag_all(adm, classes[0], "john.doe@example.com") == 2
+    adm.commit()
+    c = adm.cursor()
+    c.execute("SELECT Labels, Note, Status FROM cz.BugReport ORDER BY BugId")
+    assert [tuple(r) for r in c.fetchall()] == [("NU1301", "Failure class: NU1301", "open")] * 2
+    classes = fc.collect(adm)
+    assert classes[0]["flagged"] == 2 and fc.flag_all(adm, classes[0], "john.doe@example.com") == 0
+    fc.keep(adm, "build:NU1301", "ignored", "their feed", "john.doe@example.com")
+    fc.keep(adm, "build:NU1301", None, "their own feed", "john.doe@example.com")
+    adm.commit()
+    got = fc.collect(adm)[0]
+    assert (got["state"], got["note"], got["by"]) == ("ignored", "their own feed", "john.doe@example.com")
+    fc.keep(adm, "build:NU1301", "watched", None, "john.doe@example.com")
+    adm.commit()
+    assert fc.collect(adm)[0]["state"] == "watched" and fc.collect(adm)[0]["note"] == "their own feed"
+    data = br.export(adm)
+    assert data["failure_classes"][0]["components"] == 2 and len(data["reports"]) == 2
+    assert br.export(adm, [data["reports"][0]["id"]])["failure_classes"] == []
+    with pytest.raises(Exception):
+        c.execute("UPDATE cz.FailureClass SET State = N'gone'")
+    adm.rollback()
+    with pytest.raises(Exception):
+        x = as_("cz_fc_writer").cursor()
+        x.execute("SELECT COUNT(*) FROM cz.FailureClass")
+        x.fetchall()

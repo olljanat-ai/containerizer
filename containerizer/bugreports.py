@@ -22,6 +22,15 @@ Containerizer.
   alone. A replaced prompt is kept with the try and exported next to its result, so wordings that work better can
   go into the next version of Containerizer. Nothing outside the try uses it.
 
+- **Keep trying** (the try's form): up to AUTO_CHOICES tries in a row without a person between them. After a try
+  that still fails, `auto_next` queues the next one: from the best state so far (this try's changes when it got
+  further, else the ones it started from), told what the earlier tries changed. It ends when the component builds
+  and runs, at the number of tries chosen, when two tries in a row end with the same failure, or when the LLM finds
+  nothing to change; **Stop** on the report cancels its waiting and running tries, which ends the row too.
+
+- **Failure classes** (failureclasses.py; the same page): every failed component of the latest scans, grouped by
+  what failed, counted, to be flagged together or ignored.
+
 Source file contents are not in a report: logs, the Dockerfile and finding evidence can still name things, which is
 what the keywords are for.
 """
@@ -59,6 +68,9 @@ MAX_FILE_CHARS = 24000            # of a file shown to the LLM
 MAX_LISTED = 300                  # file names offered to the LLM
 MAX_LLM_CALLS = 3                 # per try: the plan, the code change, and one more when its edits were refused
 MAX_PATCH_CHARS = 200_000
+AUTO_CHOICES = (1, 2, 3, 5, 8)    # tries in a row the administrator may ask for (keep trying)
+AUTO_SAME = 2                     # tries in a row that end with the same failure: the row stops
+AUTO_TRIED = 6                    # earlier tries of the row the next one is told about
 OUTCOME_TEXT = {"helped": "Helped: it builds and runs with the change",
                 "further": "Got further: it gets further with the change, and still fails",
                 "not-helped": "Did not help: it fails as before with the change",
@@ -367,12 +379,20 @@ def replaced_prompts(given: dict | None) -> dict[str, str]:
     return out
 
 
+def base_of(job_id: int, res: dict) -> dict:
+    """What a try that continues from the try `job_id` starts with: its changes so far and how far it got."""
+    last = res.get("after") or res.get("before") or {}
+    return {"job": int(job_id), "plan_patch": res.get("plan_patch_total") or {}, "code_patch": res.get("code_patch") or "",
+            "status": last.get("status"), "steps": last.get("steps") or "", "log_tail": last.get("log_tail") or ""}
+
+
 def queue_try(conn, bug_id: int, hint: str, parent: int | None = None, code_lines: int = 0,
-              prompts: dict | None = None) -> tuple[int | None, str]:
+              prompts: dict | None = None, auto_tries: int = 1) -> tuple[int | None, str]:
     """Queue a try for a report: (job id or 0 when the same one waits, "") or (None, why not). `parent`: the try
     to continue from (its changes are the starting point). `code_lines`: how many lines of the application's code
     the LLM may change (0: the build plan only). `prompts`: {"plan", "code"} system prompts for this try alone
-    (the ones that differ from the built-in texts are kept)."""
+    (the ones that differ from the built-in texts are kept). `auto_tries`: keep trying, up to this many tries in a
+    row (auto_next)."""
     import hashlib
     from .admin_refactor import order_source
     from .llmqueue import SqlJobQueue
@@ -402,16 +422,16 @@ def queue_try(conn, bug_id: int, hint: str, parent: int | None = None, code_line
         got = _job_try(conn, parent)
         if got is None or got[0].get("bug_id") != int(r["BugId"]):
             return None, "That try is not a finished try of this report."
-        res = got[1]
-        last = res.get("after") or res.get("before") or {}
-        base = {"job": int(parent), "plan_patch": res.get("plan_patch_total") or {}, "code_patch": res.get("code_patch") or "",
-                "status": last.get("status"), "steps": last.get("steps") or "", "log_tail": last.get("log_tail") or ""}
+        base = base_of(parent, got[1])
     project = (case.get("component") or {}).get("project")
     payload = {"bug_id": int(r["BugId"]), "app": r["App"], "application_id": r["ApplicationId"], "component": r["Component"],
                "project": project, "source": source, "commit": case["commit"], "hint": hint, "code_lines": code_lines,
                "parent": int(parent) if parent else None, "base": base, "system_prompts": replaced_prompts(prompts),
                "flagged_status": (case.get("verification") or {}).get("status")}
-    key = hashlib.sha256(f"{r['BugId']}|{parent or 0}|{code_lines}|{hint}|{json.dumps(payload['system_prompts'], sort_keys=True)}"
+    auto_tries = max(1, min(int(auto_tries or 1), max(AUTO_CHOICES)))
+    if auto_tries > 1:
+        payload["auto"] = {"n": 1, "of": auto_tries, "tried": [], "fail": "", "same": 0}
+    key = hashlib.sha256(f"{r['BugId']}|{parent or 0}|{code_lines}|{auto_tries}|{hint}|{json.dumps(payload['system_prompts'], sort_keys=True)}"
                          .encode()).hexdigest()
     # no ProjectPath: QueueLlmJob skips a waiting job of the same component, and every try is kept
     job = {"Kind": KIND, "Reason": None, "App": r["App"], "Repository": r["App"], "SourceKey": r.get("SourceKey"),
@@ -422,7 +442,7 @@ def queue_try(conn, bug_id: int, hint: str, parent: int | None = None, code_line
 
 
 def try_prompt(app: str, component: str, kind: str, plan: dict, stage: str, log_tail: str, hint: str,
-               files: list[str] | None = None, code_lines: int = 0) -> str:
+               files: list[str] | None = None, code_lines: int = 0, tried: list | None = None) -> str:
     from .ai import PLAN_HELP, PLAN_RULES
     rules = PLAN_RULES if not code_lines else "Never run as root or disable security settings."
     code = ""
@@ -430,6 +450,9 @@ def try_prompt(app: str, component: str, kind: str, plan: dict, stage: str, log_
         code = (f"\n\nYou may also change the application's code, at most {code_lines} lines in all, when the build plan "
                 "alone cannot do it. Name in `files` the files you need to read first (at most "
                 f"{code_files_allowed(code_lines)}, from this list; [] when the plan patch is enough):\n" + "\n".join(files or []))
+    if tried:           # keep trying: what the row's earlier tries did, so that this one does something else
+        code = ("\n\nEarlier tries already made these changes, with these results. Do not repeat a change that did not "
+                "help; try something else:\n" + "\n".join(f"- {t.get('changed')}: {t.get('result')}" for t in tried)) + code
     return (f"A generated container for {app}/{component} failed at the {stage} stage.\n\nBuild plan:\n"
             f"{json.dumps({k: v for k, v in plan.items() if k not in ('applied', 'reasons')}, indent=1, default=str)[:6000]}\n\n"
             f"{PLAN_HELP.get(kind, PLAN_HELP['dotnet'])}\n{rules}\n\nLog tail:\n{log_tail[-8000:]}\n\n"
@@ -530,8 +553,83 @@ def outcome_of(before: str, after: str | None) -> str:
     return "worse" if score_of(after) < score_of(before) else "not-helped"
 
 
-def try_handler(job: dict, ask=None, verify=None) -> dict:
-    """The LLM queue's handler of `bugtry` jobs. From the flagged commit, or from the changes of the try it continues
+def fingerprint(result: dict) -> str:
+    """What a try ended with, without the numbers that change from run to run: the same on two tries in a row means
+    the row is stuck."""
+    import hashlib
+    from .buildlog import error_lines
+    last = result.get("after") or result.get("before") or {}
+    text = re.sub(r"\d+", "#", error_lines(str(last.get("log_tail") or ""), 600))
+    return hashlib.sha1(f"{last.get('status')}|{text}".encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def auto_next(job: dict, result: dict, queue=None) -> dict | None:
+    """Keep trying (payload auto: n of `of` tries): after a try that still fails, queue the next one, or say why the
+    row ends. The next try starts from the best state so far (this try's changes when it got further than where it
+    started, else what it started from) and is told what the row's tries changed. Returns result["auto"]: n, of and
+    `done`, `stopped` (why) or `next_job`; None for a single try."""
+    import hashlib
+    pl = job["Payload"]
+    au = pl.get("auto") or {}
+    n, of = int(au.get("n") or 1), int(au.get("of") or 1)
+    if of <= 1:
+        return None
+    out = {"n": n, "of": of}
+    oc = result.get("outcome")
+    if oc in ("helped", "already-fixed"):
+        return {**out, "done": "it builds and runs"}
+    if oc == "not-tried":
+        return {**out, "stopped": "the try could not be made"}
+    if oc == "nothing-to-try":
+        return {**out, "stopped": "the LLM found no change to try"}
+    fp = fingerprint(result)
+    same = int(au.get("same") or 0) + 1 if fp == au.get("fail") else 1
+    if same >= AUTO_SAME:
+        return {**out, "stopped": f"{same} tries in a row ended with the same failure"}
+    if n >= of:
+        return {**out, "stopped": f"{of} tries: the number you chose"}
+    jid = int(job.get("JobId") or 0)
+    llm = result.get("llm") or {}
+    what = "; ".join(x for x in (str(llm.get("diagnosis") or "")[:300],
+                                 f"build plan {json.dumps(llm['plan_patch'])[:300]}" if llm.get("plan_patch") else "",
+                                 f"{int(result.get('code_lines_changed') or 0)} lines of code"
+                                 if result.get("code_lines_changed") else "") if x)
+    tried = [*(au.get("tried") or []), {"job": jid, "changed": what or "no change", "result": OUTCOME_TEXT.get(oc, oc)}]
+    nxt = {**pl, "auto": {"n": n + 1, "of": of, "tried": tried[-AUTO_TRIED:], "fail": fp, "same": same}}
+    if int(result.get("score") or 0) > score_of((result.get("before") or {}).get("status")):
+        nxt.update(parent=jid, base=base_of(jid, result))       # it got further: the next one goes on from here
+    if queue is None:
+        if not job.get("_connect"):
+            return {**out, "stopped": "no results database to queue the next try in"}
+        from .llmqueue import SqlJobQueue
+        queue = SqlJobQueue(job["_connect"])
+    key = hashlib.sha256(f"{pl.get('bug_id')}|auto|{jid}|{n + 1}".encode()).hexdigest()
+    try:
+        nid = queue.add({"Kind": KIND, "Reason": None, "App": job.get("App"), "Repository": job.get("Repository"),
+                         "SourceKey": job.get("SourceKey"), "ApplicationId": job.get("ApplicationId"),
+                         "AssessmentId": job.get("AssessmentId"), "Component": job.get("Component"), "ProjectPath": None,
+                         "RuleVerdict": None, "Priority": PRIORITY, "DedupeKey": key, "Model": None,
+                         "RequestedBy": f"keep trying: after #{jid}", "InputChars": int(job.get("InputChars") or 12000),
+                         "Payload": nxt})
+    except Exception as ex:  # noqa: BLE001
+        return {**out, "stopped": f"the next try could not be queued: {type(ex).__name__}: {str(ex)[:200]}"}
+    return {**out, "next_job": int(nid or 0)}
+
+
+def try_handler(job: dict, ask=None, verify=None, queue=None) -> dict:
+    """The LLM queue's handler of `bugtry` jobs: one try (try_once), and the next one of its row (auto_next)."""
+    out = try_once(job, ask, verify)
+    auto = auto_next(job, out["result"], queue)
+    if auto:
+        out["result"]["auto"] = auto
+        tail = (f"next: #{auto['next_job']}" if auto.get("next_job") else
+                f"stopped: {auto['stopped']}" if auto.get("stopped") else auto.get("done") or "")
+        out["summary"] = f"{out['summary']} · try {auto['n']} of {auto['of']}, {tail}"[:400]
+    return out
+
+
+def try_once(job: dict, ask=None, verify=None) -> dict:
+    """One try of a `bugtry` job. From the flagged commit, or from the changes of the try it continues
     (payload base): build and run the component as it is (a continued try takes its parent's result), ask the LLM
     for a build-plan patch that follows the administrator's hint and, when code changes are allowed (code_lines),
     for edits of up to that many lines in files it asks to read; build and run with the changes. At most
@@ -615,8 +713,8 @@ def try_handler(job: dict, ask=None, verify=None) -> dict:
         schema = TRY_SCHEMA if not code_lines else {**TRY_SCHEMA, "required": ["diagnosis", "fix_json", "files"],
                                                     "properties": {**TRY_SCHEMA["properties"],
                                                                    "files": {"type": "array", "items": {"type": "string"}}}}
-        answer = ask(try_prompt(a.name, c.name, kind, plan, stage, log_tail, str(pl.get("hint") or ""), listed, code_lines),
-                     schema, own.get("plan"))
+        answer = ask(try_prompt(a.name, c.name, kind, plan, stage, log_tail, str(pl.get("hint") or ""), listed, code_lines,
+                                (pl.get("auto") or {}).get("tried")), schema, own.get("plan"))
         result["llm_calls"] += 1
         try:
             fix = json.loads(answer.get("fix_json") or "{}")
@@ -681,6 +779,24 @@ def try_handler(job: dict, ask=None, verify=None) -> dict:
             shutil.rmtree(work, ignore_errors=True)
 
 
+def stop_tries(conn, bug_id: int, user: str) -> int:
+    """Stop a report's tries: the waiting ones are skipped and the running one is cancelled (the runner sees it within
+    seconds). A row of tries (keep trying) ends with them: only a finished try queues the next. How many."""
+    live = [t["id"] for t in tries(conn, {int(bug_id)}).get(int(bug_id), []) if t["state"] in ("queued", "approval", "running")]
+    if not live:
+        return 0
+    ids = ",".join(str(int(i)) for i in live)
+    cur = conn.cursor()
+    cur.execute("UPDATE cz.LlmJob SET Status = N'skipped', FinishedAt = SYSUTCDATETIME(), Note = %s "
+                f"WHERE JobId IN ({ids}) AND Kind = N'bugtry' AND Status IN (N'queued', N'approval')",
+                (f"stopped on the Bug reports page by {user}"[:400],))
+    n = max(cur.rowcount, 0)
+    cur.execute("UPDATE cz.LlmJob SET CancelRequestedAt = SYSUTCDATETIME(), CancelRequestedBy = %s "
+                f"WHERE JobId IN ({ids}) AND Kind = N'bugtry' AND Status = N'running' AND CancelRequestedAt IS NULL",
+                ((user or "")[:256],))
+    return n + max(cur.rowcount, 0)
+
+
 def stars(score: int) -> str:
     score = max(0, min(int(score or 0), 5))
     return "★" * score + "☆" * (5 - score)
@@ -705,7 +821,11 @@ def tries(conn, bug_ids=None) -> dict:
         t = {"id": int(r["JobId"]), "continues": pl.get("parent"), "hint": pl.get("hint") or "", "state": state,
              "code_lines_allowed": int(pl.get("code_lines") or 0), "system_prompts": pl.get("system_prompts") or {},
              "asked_at": r["QueuedAt"].isoformat() if r.get("QueuedAt") else None, "asked_by": r.get("RequestedBy")}
+        if (pl.get("auto") or {}).get("of"):
+            t["auto"] = {"n": int(pl["auto"].get("n") or 1), "of": int(pl["auto"]["of"])}
         if r["Status"] == "answered":
+            if res.get("auto"):
+                t["auto"] = res["auto"]
             t.update({k: res.get(k) for k in ("outcome", "score", "reason", "before", "llm", "after", "plan_patch_total",
                                               "code_patch", "code_lines_changed", "llm_calls") if res.get(k) is not None})
         elif r["Status"] == "failed":
@@ -741,6 +861,11 @@ def _try_form(bug_id: int, csrf: str, parent: int | None = None, prompts: dict |
             + f"<div class='formrow'><textarea name='Hint' rows='2' maxlength='{MAX_HINT}' required style='min-width:520px' "
             f"aria-label='What the LLM should try' placeholder='{e(ph)}'></textarea>"
             f"<select name='CodeLines' aria-label='Code changes'>{lines}</select>"
+            "<select name='Tries' aria-label='How many tries' title='Keep trying: after a try that still fails the next one "
+            "starts by itself, from the best state so far, until it builds and runs, the tries are used up, or two in a row "
+            "end with the same failure'>"
+            + "".join(f"<option value='{n}'>{'One try' if n == 1 else f'Keep trying: up to {n} tries'}</option>" for n in AUTO_CHOICES)
+            + "</select>"
             f"<button class='secondary'>{'Continue from this try' if parent else 'Let the LLM try'}</button></div>{sysp}</form>")
 
 
@@ -781,6 +906,17 @@ def tries_html(bug: dict, items: list[dict], csrf: str) -> str:
                     "running": "Running", "failed": "Failed", "cancelled": "Cancelled"}.get(t["state"], t["state"])
             head = f"<b>{e(head)}</b>" + (f" <span class='muted'>{e(t.get('error') or '')}</span>" if t.get("error") else "")
         code = f" <span class='muted small'>· code up to {t['code_lines_allowed']} lines</span>" if t.get("code_lines_allowed") else ""
+        au = t.get("auto") or {}
+        if au.get("of", 1) > 1:
+            code += f" <span class='chip'>try {int(au.get('n') or 1)} of {int(au['of'])}</span>"
+            if au.get("next_job"):
+                more = (f"<div class='small'>Keeps trying: the next try is <a href='#try{int(au['next_job'])}'>#{int(au['next_job'])}</a>.</div>") + more
+            elif au.get("stopped"):
+                more = f"<div class='small'>Stopped trying: {e(au['stopped'])}.</div>" + more
+            elif au.get("done"):
+                more = f"<div class='small'>Done trying: {e(au['done'])}.</div>" + more
+            elif t["state"] in ("queued", "approval", "running"):
+                more = "<div class='small muted'>When it still fails, the next try starts by itself.</div>" + more
         if t.get("system_prompts"):
             code += (" <span class='muted small'>· its own system prompt for "
                      + " and ".join("the " + k + " change" for k in PROMPT_STEPS if k in t["system_prompts"]) + "</span>")
@@ -794,7 +930,11 @@ def tries_html(bug: dict, items: list[dict], csrf: str) -> str:
     form = _try_form(bug["BugId"], csrf) if is_open else ""
     if not rows and not form:
         return ""
-    return (f"<section class='diff' id='tries{int(bug['BugId'])}' style='padding:10px 14px'><b>#{int(bug['BugId'])} {e(bug['App'])} / {e(bug['Component'])}</b>"
+    live = sum(1 for t in items if t["state"] in ("queued", "approval", "running"))
+    stop = (f" <form method='post' action='{BASE}/{int(bug['BugId'])}/stop' class='inline'>{csrf}<button class='link danger' "
+            f"title='Cancels this report’s waiting and running tries; a row of tries ends with them'>Stop the {live} waiting or "
+            f"running tr{'ies' if live != 1 else 'y'}</button></form>") if live else ""
+    return (f"<section class='diff' id='tries{int(bug['BugId'])}' style='padding:10px 14px'><b>#{int(bug['BugId'])} {e(bug['App'])} / {e(bug['Component'])}</b>{stop}"
             + (f"<ul class='checks'>{rows}</ul>" if rows else "")
             + (f"<p class='small muted' style='margin:8px 0 2px'>A new try from the flagged commit:</p>{form}" if form else "")
             + "</section>")
@@ -840,11 +980,18 @@ def export(conn, ids: list[int] | None = None, rand=None, now: datetime | None =
     keywords = parse_keywords(keywords_text(conn))
     replace, counts = anonymizer(keywords, rand)
     bugs = anonymize(bugs, replace)
+    classes = []
+    if not ids:                             # the whole picture goes with a view's export, not with one report's
+        try:
+            from . import failureclasses
+            classes = anonymize(failureclasses.exported(conn), replace)
+        except Exception:  # noqa: BLE001      a database from before schema 67
+            conn.rollback()
     return {"format": "containerizer-bug-reports/1", "containerizer": __version__,
             "exported_at": (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "anonymized": {"keywords": len(keywords), "replacements": counts["n"],
                            "how": "each keyword is replaced by one random word, the same within this file"},
-            "builtin_system_prompts": builtin_prompts(), "reports": bugs}
+            "builtin_system_prompts": builtin_prompts(), "failure_classes": classes, "reports": bugs}
 
 
 # --------------------------------------------------------------------------- the pages
@@ -942,6 +1089,12 @@ def show(adm, conn, s, a, q: dict | None = None) -> "Response":  # noqa: F821
     else:
         body.append("<p class='muted'>Nothing is flagged. On an application's page, a component whose build or run failed "
                     "has <b>Flag as a Containerizer bug</b> in its <i>Build and run</i> block.</p>")
+    try:
+        from . import failureclasses
+        body.append(failureclasses.section(conn, csrf, q.get("classes", [""])[0]))
+    except Exception as ex:  # noqa: BLE001      a database from before schema 67
+        conn.rollback()
+        print(f"failure classes: {type(ex).__name__}: {ex}", file=sys.stderr)
     blocks = "".join(tries_html(r, done.get(int(r["BugId"]), []), csrf) for r in rows)
     if blocks:
         body.append("<h2 id='tries'>Let the LLM try</h2><p class='small'>Write what to try for a report. The LLM queue builds "
@@ -953,7 +1106,10 @@ def show(adm, conn, s, a, q: dict | None = None) -> "Response":  # noqa: F821
                     "builds and runs), and <b>best so far</b> marks the try to go on from; <i>Continue from this try</i> "
                     "starts the next one from any try's changes, not only the latest. A report with tries cannot be "
                     "removed, only closed. <i>System prompts of this try</i> shows what the LLM is told about its role and "
-                    "lets you change it for that try alone.</p>" + blocks)
+                    "lets you change it for that try alone. <b>Keep trying</b> makes up to that many tries in a row: after a "
+                    "try that still fails the next one starts by itself, from the best state so far and told what was "
+                    "already tried, until the component builds and runs, the tries are used up, two tries in a row end "
+                    "with the same failure, or you stop them.</p>" + blocks)
     n = len(parse_keywords(kw))
     body.append("<h2 id='export'>Export</h2>"
                 + (f"<p><a class='button' href='{e(BASE + '/export.json' + here(view=view, label=label)[len(BASE):])}' download>"
@@ -1037,7 +1193,8 @@ def route(adm, conn, s, a, method: str, parts: list, q: dict, form: dict):
             jid, why = queue_try(conn, int(parts[1]), form.get("Hint", [""])[0],
                                  int(parent) if re.fullmatch(r"\d{1,9}", parent) else None,
                                  int(lines) if re.fullmatch(r"\d{1,4}", lines) else 0,
-                                 {step: form.get(f"Prompt_{step}", [""])[0] for step in PROMPT_STEPS})
+                                 {step: form.get(f"Prompt_{step}", [""])[0] for step in PROMPT_STEPS},
+                                 int(form.get("Tries", ["1"])[0]) if re.fullmatch(r"\d", form.get("Tries", ["1"])[0]) else 1)
             conn.commit()
         except Exception as ex:  # noqa: BLE001
             conn.rollback()
@@ -1045,6 +1202,20 @@ def route(adm, conn, s, a, method: str, parts: list, q: dict, form: dict):
             jid, why = None, "The LLM queue could not take it."
         msg = why or ("Queued: the LLM queue page shows how far it is." if jid else "The same try already waits.")
         return redirect(f"{BASE}?msg={quote(msg)}#tries")
+    if len(parts) == 3 and re.fullmatch(r"\d{1,9}", parts[1]) and parts[2] == "stop":
+        try:
+            n = stop_tries(conn, int(parts[1]), s.user)
+            conn.commit()
+        except Exception as ex:  # noqa: BLE001
+            conn.rollback()
+            print(f"bug report {parts[1]}, stopping its tries: {type(ex).__name__}: {ex}", file=sys.stderr)
+            n = 0
+        return redirect(f"{BASE}?msg={'Stopped' if n else 'No+waiting+or+running+try+to+stop'}"
+                        + (f"+{n}+tr{'ies' if n != 1 else 'y'}.+A+running+one+ends+within+seconds." if n else ".")
+                        + f"#tries{int(parts[1])}")
+    if len(parts) >= 2 and parts[1] == "classes":
+        from . import failureclasses
+        return failureclasses.route(conn, s, method, parts, form) or nf
     if len(parts) == 3 and re.fullmatch(r"\d{1,9}", parts[1]) and parts[2] in ("resolve", "close", "reopen", "remove", "labels"):
         from urllib.parse import quote
         bid = int(parts[1])
@@ -1068,6 +1239,11 @@ def route(adm, conn, s, a, method: str, parts: list, q: dict, form: dict):
             cur.execute("UPDATE cz.BugReport SET Status = %s, StatusNote = %s WHERE BugId = %s",
                         ({"resolve": "resolved", "close": "closed", "reopen": "open"}[parts[2]],
                          f"{'reopened' if parts[2] == 'reopen' else 'set'} by {s.user}"[:300], bid))
+        if parts[2] in ("resolve", "close"):        # nothing goes on trying for a settled report
+            try:
+                stop_tries(conn, bid, s.user)
+            except Exception:  # noqa: BLE001      no LLM queue in this database
+                pass
         conn.commit()
         return say({"resolve": "Marked resolved.", "close": "Closed.", "reopen": "Reopened.", "remove": "Removed."}[parts[2]])
     return nf

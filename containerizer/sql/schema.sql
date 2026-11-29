@@ -3696,3 +3696,20 @@ IF OBJECT_ID(N'[${schema}].LlmPrompt', N'U') IS NOT NULL DROP TABLE [${schema}].
 GO
 IF NOT EXISTS (SELECT 1 FROM [${schema}].SchemaVersion WHERE Version = 66) INSERT [${schema}].SchemaVersion (Version) VALUES (66);
 GO
+
+-- 67: failure classes (failureclasses.py): what an administrator decided about a class of failed builds and runs
+-- (ignored, or watched again, and a note), by the class's key. The failures themselves are read from the latest scans.
+IF OBJECT_ID(N'[${schema}].FailureClass', N'U') IS NULL
+CREATE TABLE [${schema}].FailureClass (
+    ClassKey  nvarchar(200)  NOT NULL CONSTRAINT PK_FailureClass PRIMARY KEY,
+    State     nvarchar(10)   NOT NULL CONSTRAINT DF_FailureClass_State DEFAULT N'watched'
+              CONSTRAINT CK_FailureClass_State CHECK (State IN (N'watched', N'ignored')),
+    Note      nvarchar(1000) NOT NULL CONSTRAINT DF_FailureClass_Note DEFAULT N'',
+    UpdatedBy nvarchar(200)  NULL,
+    UpdatedAt datetime2(0)   NOT NULL CONSTRAINT DF_FailureClass_UpdatedAt DEFAULT SYSUTCDATETIME()
+);
+GO
+GRANT SELECT, INSERT, UPDATE ON [${schema}].FailureClass TO [${schema}_admin];
+GO
+IF NOT EXISTS (SELECT 1 FROM [${schema}].SchemaVersion WHERE Version = 67) INSERT [${schema}].SchemaVersion (Version) VALUES (67);
+GO
