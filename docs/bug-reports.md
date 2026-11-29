@@ -48,6 +48,44 @@ tries is closed and kept instead, see below).
 ![Admin, Bug reports: the flagged cases, Export JSON and the anonymization keywords](images/admin-bug-reports.png#only-light){ .cz-shot }
 ![Admin, Bug reports: the flagged cases, Export JSON and the anonymization keywords](images/admin-bug-reports-dark.png#only-dark){ .cz-shot }
 
+## Failure classes
+
+A flag is one case you happened to look at. **Failure classes**, on the same page, shows all of them at once:
+every component whose build or run failed in its application's latest scan, grouped by what failed and counted.
+The class with the most applications is first, because a fix for it helps the most.
+
+![Failure classes: what fails, in how many applications and components, with Flag all and Ignore](images/admin-failure-classes.png#only-light){ .cz-shot }
+![Failure classes: what fails, in how many applications and components, with Flag all and Ignore](images/admin-failure-classes-dark.png#only-dark){ .cz-shot }
+
+The class of a failed component is taken from the reason and the end of the log that its scan stored, without
+anything that names the application:
+
+| What the log has | The class | Example |
+|---|---|---|
+| A compiler, NuGet, MSBuild or TypeScript error code | the first code | `NU1301`, `CS0246`, `TS2307` |
+| npm's error code | that code | `npm ENOTSUP` |
+| An exception (a failed run is looked at for this first) | its type | `System.DllNotFoundException` |
+| None of these | the first error line, with paths, quoted names and numbers taken out | `docker: invalid spec: <path>:<path>: too many colons.` |
+
+A build class and a run class are kept apart. Open a class to see its components, each with a link to its
+application and what that one said. The table shows how many applications and components a class has and how many
+of them are flagged already.
+
+What you can do with a class:
+
+- **Flag all** makes a bug report of every component of the class that has no open one (at most 50 at a time),
+  each with the class as its label and *Failure class: ...* as its note. The reports are then in the table above:
+  export them, or let the LLM try a fix on one and use what works for the others.
+- **Ignore** takes a class off the list when the applications are at fault and not Containerizer (a Windows-only
+  service, a feed nobody has access to). It moves to **Ignored**, where **Watch again** brings it back. Components
+  that fail the same way later land in the ignored class too.
+- **The note** says why a class is ignored or what fixes it. **Save** stores it without changing anything else.
+
+Nothing is stored about the failures themselves: the classes are read from the latest scans every time the page
+opens, so a class disappears when its components build and run again. Only what you decided about a class (ignored
+or watched, the note, and who set it) is kept (`cz.FailureClass`, schema 67). The [export](#the-export) carries
+the classes with their counts, so the maintainers see which failure is the most common, not only the flagged cases.
+
 ## Working through B-rated applications
 
 A rating of **B** means *targeted code changes*: the application should become **A**, or there should be a
@@ -106,6 +144,35 @@ tests the idea for you:
 
 A try makes at most three LLM calls and two builds, so it cannot run for long. The scan's own Dockerfile text is
 not edited directly: it follows from the plan.
+
+### Keep trying
+
+One try is one idea. With **Keep trying: up to 2, 3, 5 or 8 tries** in the try's form, the next try starts by
+itself after a try that still fails, with nobody in between:
+
+- It starts from **the best state so far**: from this try's changes when the try got further than where it
+  started, otherwise from what this try started with (its changes are left out).
+- It works under the same words of yours, the same code allowance and the same system prompts, and the LLM is told
+  what the earlier tries of the row changed and how each ended, so that it tries something else.
+
+The row ends at the first of these, and the last try says which:
+
+| The row ends when | The try shows |
+|---|---|
+| The component builds and runs | *Done trying: it builds and runs* |
+| The number of tries you chose is used up | *Stopped trying: 5 tries: the number you chose* |
+| Two tries in a row end with the same failure (more tries would not change it) | *Stopped trying: 2 tries in a row ended with the same failure* |
+| The LLM finds nothing to change, or the try could not be made | *Stopped trying: the LLM found no change to try* |
+| You stop it | the waiting try is *Cancelled* |
+
+Each try of a row is an ordinary try: it is kept, rated, shown with **try 2 of 5** next to it, and can be
+continued by hand. While tries of a report wait or run, **Stop the waiting or running tries** next to the report's
+name skips the waiting ones and cancels the running one (it ends within seconds); a row ends with them, since only
+a finished try starts the next. Marking a report resolved or closing it stops its tries too. The tries are also
+jobs on the **LLM queue** page, where each can be skipped or cancelled alone, and when the kind *Bug report try*
+needs approval there, every try of a row waits for it.
+
+A row costs at most three LLM calls and two builds per try, so *up to 8 tries* is at most 24 calls.
 
 ### Every try is kept, and any of them can be continued
 
@@ -202,6 +269,12 @@ as `containerizer-bug-reports-<date>.json`:
  "exported_at": "2026-11-27T12:10:00Z",
  "anonymized": {"keywords": 3, "replacements": 41, "how": "each keyword is replaced by one random word, the same within this file"},
  "builtin_system_prompts": {"plan": "...", "code": "..."},
+ "failure_classes": [
+  {"class": "build:NU1301", "stage": "build", "title": "NU1301", "state": "watched", "note": "",
+   "applications": 4, "components": 7, "flagged": 2,
+   "members": [{"application": "maple-3f9a", "component": "maple-3f9a.Api", "report": 3,
+                "message": "The local source '…' doesn't exist."}]}
+ ],
  "reports": [
   {
    "id": 3, "status": "open", "flagged_at": "2026-11-27T12:04:00", "labels": ["nuget", "windows path"],
@@ -213,6 +286,7 @@ as `containerizer-bug-reports-<date>.json`:
    "findings": [{"rule": "cert-store", "severity": "config", "title": "...", "evidence": "..."}],
    "tries": [{"id": 412, "continues": null, "hint": "build on the full image and add libgdiplus", "state": "done",
               "outcome": "further", "score": 2, "code_lines_allowed": 0,
+              "auto": {"n": 1, "of": 3, "next_job": 418},
               "before": {"status": "build-failed", "steps": "...", "log_tail": "..."},
               "llm": {"diagnosis": "...", "plan_patch": {"base": "full", "add_packages": ["libgdiplus"]}},
               "after": {"status": "run-failed", "steps": "...", "log_tail": "..."},
@@ -225,6 +299,10 @@ as `containerizer-bug-reports-<date>.json`:
  ]
 }
 ```
+
+`failure_classes` is every [failure class](#failure-classes) of the latest scans, the ignored ones too, and is
+left out when one report alone is exported. A try of a [row](#keep-trying) has `auto`: which try of how many it
+was, and `next_job`, `stopped` (why) or `done`.
 
 Reports are kept in the database (`cz.BugReport`, schema 65) until an administrator removes them; only
 administrators can flag, read and export them.
