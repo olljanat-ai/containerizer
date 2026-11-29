@@ -157,7 +157,9 @@ def test_flagging_and_exporting_in_sql_server():
                                 "evidence": "src/Api/Program.cs:3"}]
     att = rep["attempts"][0]
     assert "FROM mcr.microsoft.com/dotnet/sdk:10.0" in att["dockerfile_and_command"] and "error NU1301" in att["log"]
-    assert "contoso" not in json.dumps(data["reports"]).casefold() and data["anonymized"]["replacements"] == 2
+    assert "contoso" not in json.dumps(data["reports"]).casefold()
+    # the application's name is replaced in the failure classes too (one member)
+    assert "contoso" not in json.dumps(data["failure_classes"]).casefold() and data["anonymized"]["replacements"] == 3
     assert br.flagged(type("A", (), {"connect_admin": lambda self: as_("cz_bug_admin")})(), {"ApplicationId": rep_app(adm)}) == {api: bug}
     # a try is a job of the LLM queue's kind bugtry, and its result comes back with the report
     from containerizer.llmqueue import SqlJobQueue
