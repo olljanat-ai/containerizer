@@ -8,6 +8,14 @@ yourself: a tag push starts the release too). Each release publishes the applian
 release (X.Y.Z, Z > 0) must not change the OS image (`appliance/`, `monitoring/`) since X.Y.0: appliances install
 it as an app update, without an OS upgrade. OS changes go into a minor or major release.
 
+## 0.54.10 (2026-11-30)
+
+- **Fix: `Microsoft.AspNet.WebApi.Core` is recognised as ASP.NET Web API 2.** Package rules match the whole package
+  name, so a project that referenced only `Microsoft.AspNet.WebApi.Core` (without `WebApi.WebHost` or a
+  `System.Web.Http` assembly reference, as in SDK-style projects) got no *ASP.NET (System.Web) MVC/Web API* finding
+  and no port plan for it, and an ASP.NET Core app that still restores the package was rated A without the
+  *.NET Framework ASP.NET packages in an ASP.NET Core app* warning. Both rules now include it.
+
 ## 0.54.9 (2026-11-29)
 
 - **New: failure classes.** *Admin → Bug reports* has a section that groups every component whose build or run
