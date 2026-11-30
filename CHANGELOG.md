@@ -8,6 +8,12 @@ yourself: a tag push starts the release too). Each release publishes the applian
 release (X.Y.Z, Z > 0) must not change the OS image (`appliance/`, `monitoring/`) since X.Y.0: appliances install
 it as an app update, without an OS upgrade. OS changes go into a minor or major release.
 
+## 0.54.11 (2026-11-30)
+
+- **New: product anchors on the front page.** Each product's heading has an id named after the product, so a link
+  opens the front page at that product (`/#customer-portal`, also with filters: `/?bu=3#customer-portal`). The **¶**
+  shown next to the heading when you point at it is the link to copy. A second product of the same name gets `-2`.
+
 ## 0.54.10 (2026-11-30)
 
 - **Fix: `Microsoft.AspNet.WebApi.Core` is recognised as ASP.NET Web API 2.** Package rules match the whole package

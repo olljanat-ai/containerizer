@@ -974,6 +974,18 @@ def render_overview(data: dict, bu_filter: str | None = None, nav: str = "", tag
     listed = [a for a in apps if rated(a, rating_filter)] if rating_filter is not None else apps
 
     sections = []
+    used_ids: set = set()
+
+    def anchor(name: str) -> str:
+        """The product heading's id, from its name (customer-portal), so a link can point at the product; a second
+        product of the same name gets -2."""
+        base = re.sub(r"[^\w]+", "-", name.casefold()).strip("-_")[:80] or "product"
+        hid, n = base, 1
+        while hid in used_ids:
+            n += 1
+            hid = f"{base}-{n}"
+        used_ids.add(hid)
+        return hid
     groups: dict = {}
     for a in listed:
         groups.setdefault((a["BusinessUnitName"] or "", a["BusinessUnitId"]), {}).setdefault(
@@ -989,8 +1001,10 @@ def render_overview(data: dict, bu_filter: str | None = None, nav: str = "", tag
                 f"<td class='num'>{int(a['Score'])}</td>"
                 f"<td class='num'>{int(a['Components'])}</td><td>{e(a['MainObstacle'] or '-')}</td></tr>"
                 for a in sorted(lst, key=lambda a: (a["Rating"], -int(a["Score"]), a["ApplicationName"].lower())))
-            body.append(f"<div class='product'><h3>{e(prod or UNASSIGNED + ' to a product')}{_info_link(lst[0].get('ProductInfoUrl'))} "
-                        f"<span class='muted small'>{_summary_line(lst)}</span></h3>"
+            hid = anchor(prod or UNASSIGNED + " to a product")
+            body.append(f"<div class='product'><h3 id='{e(hid)}'>{e(prod or UNASSIGNED + ' to a product')}{_info_link(lst[0].get('ProductInfoUrl'))} "
+                        f"<span class='muted small'>{_summary_line(lst)}</span>"
+                        f"<a class='anchor' href='#{e(hid)}' title='Link to this product' aria-label='Link to {e(prod or 'this product')}'>¶</a></h3>"
                         f"<table><thead><tr><th>Rating</th><th>Application</th><th class='num'>Readiness</th>"
                         f"<th class='num'>Components</th><th>Main obstacle</th></tr></thead>"
                         f"<tbody>{rows}</tbody></table></div>")
@@ -1624,6 +1638,8 @@ h2{font-size:20px;margin:32px 0 8px}h3{font-size:16px;margin:20px 0 6px}h3 .smal
 .badge.rB,.badge.rC{color:#0b0b0b}.badge.plus{width:auto;min-width:28px;padding:0 5px;letter-spacing:-.5px}.badge.plus.big{min-width:64px;padding:0 8px}.badge.big{width:64px;height:64px;line-height:64px;font-size:34px;border-radius:12px;flex:none}
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}.chip{border:1px solid var(--line);border-radius:999px;padding:4px 12px;
 text-decoration:none;color:var(--fg);background:var(--card)}.chip.on{border-color:var(--fg);font-weight:600}
+.product h3{scroll-margin-top:12px}.anchor{margin-left:6px;color:var(--muted);text-decoration:none;opacity:0}
+.product h3:hover .anchor,.anchor:focus,.product h3:target .anchor{opacity:1}
 section.bu{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:4px 18px 14px;margin:18px 0}
 table{border-collapse:collapse;width:100%;font-size:14px;background:var(--card)}th{font-weight:600;color:var(--muted);font-size:13px}
 th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line);vertical-align:top}.num{text-align:right;white-space:nowrap}
