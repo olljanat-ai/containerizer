@@ -181,6 +181,22 @@ def test_netfx_mvc5_app_still_needs_a_rewrite(tmp_path):
     assert sev(tmp_path, "aspnet-mvc5-packages-on-core") is None
 
 
+def test_aspnetcore_app_restoring_webapi_core_is_flagged(tmp_path):
+    web_app(tmp_path, packages='<PackageReference Include="Microsoft.AspNet.WebApi.Core" Version="5.2.9" />',
+            tfm="net10.0")
+    assert sev(tmp_path, "aspnet-mvc5") is None
+    assert sev(tmp_path, "aspnet-mvc5-packages-on-core") == "info"
+
+
+def test_netfx_app_with_only_webapi_core_package_needs_a_rewrite(tmp_path):
+    write(tmp_path, "src/Api/Api.csproj", """
+        <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net48</TargetFramework></PropertyGroup>
+          <ItemGroup><PackageReference Include="Microsoft.AspNet.WebApi.Core" Version="5.2.9" /></ItemGroup></Project>""")
+    write(tmp_path, "src/Api/Web.config", "<configuration/>")
+    write(tmp_path, "src/Api/Global.asax", "<%@ Application %>")
+    assert sev(tmp_path, "aspnet-mvc5") == "rewrite"
+
+
 def test_own_static_named_httpcontext_current_is_not_system_web(tmp_path):
     web_app(tmp_path, 'class C { object M() => AspNetCoreHttpContext.Current; }')
     assert sev(tmp_path, "system-web-apis-in-core") is None

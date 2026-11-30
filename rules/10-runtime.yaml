@@ -338,7 +338,7 @@ rules:
     when:
       all:
         - any:
-            - package: Microsoft\.AspNet\.(Mvc|WebApi\.WebHost|WebApi|WebPages|Razor)
+            - package: Microsoft\.AspNet\.(Mvc|WebApi\.WebHost|WebApi\.Core|WebApi|WebPages|Razor)
             - sdk: MSBuild\.SDK\.SystemWeb
             - reference: System\.Web(\.Mvc|\.Http)?
         # an ASP.NET Core app on .NET 5+ that also restores the .NET Framework MVC packages (with
@@ -513,7 +513,7 @@ rules:
       all:
         - sdk: 'Microsoft\.NET\.Sdk\.Web$'
         - not: {tfm: 'net[1-4]\d{1,2}'}
-        - package: 'Microsoft\.AspNet\.(Mvc|WebApi\.WebHost|WebApi|WebPages|Razor)|Microsoft\.Web\.Infrastructure'
+        - package: 'Microsoft\.AspNet\.(Mvc|WebApi\.WebHost|WebApi\.Core|WebApi|WebPages|Razor)|Microsoft\.Web\.Infrastructure'
     severity: info
     category: framework
     effort: 0
