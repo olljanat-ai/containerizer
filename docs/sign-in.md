@@ -178,6 +178,11 @@ each rating stays in view.
 ![The front page filtered by a rating: the Rating row, and only the applications rated A](images/front-rating.png#only-light){ .cz-shot }
 ![The front page filtered by a rating: the Rating row, and only the applications rated A](images/front-rating-dark.png#only-dark){ .cz-shot }
 
+Each product's heading has an anchor named after the product, so a link can open the front page at that product:
+`/#customer-portal` (lowercase, other characters as `-`; a second product of the same name gets `-2`). The **¶** next
+to the heading, shown when you point at it, is that link to copy. It combines with the filters
+(`/?bu=3#customer-portal`).
+
 ## Sign-in for the results pages (optional)
 
 By default anyone who reaches the web UI over HTTPS can read the results. Set `CONTAINERIZER_VIEWERS`

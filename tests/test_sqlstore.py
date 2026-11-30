@@ -146,6 +146,16 @@ def test_overview_business_unit_filter():
     assert "/app/3" in html and "/app/2" not in html
 
 
+def test_overview_products_have_anchors():
+    data = overview_data()
+    data["apps"] += [_app(4, "pay", "A", "Sales", 2, "Billing", 9), _app(5, "web", "A", "Sales", 2, "Customer Portal <x>", 5)]
+    html = webui.render_overview(data)
+    assert "<h3 id='billing'>Billing" in html and "<h3 id='billing-2'>Billing" in html     # same name in another unit
+    assert "<h3 id='customer-portal-x'>Customer Portal &lt;x&gt;" in html
+    assert "<a class='anchor' href='#customer-portal-x' title='Link to this product'" in html
+    assert "<h3 id='not-assigned-to-a-product'>" in html
+
+
 def test_segmented_bar_is_proportional():
     svg = webui.segmented(Counter({"A": 3, "E": 1}), 4, "x")
     widths = [float(w) for w in re.findall(r"width='([\d.]+)'", svg)]
