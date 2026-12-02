@@ -854,6 +854,16 @@ def test_run_org_split_repository(tmp_path, monkeypatch, parallel):
     assert not (out / "acme" / "_" / "mono").exists() and not (out / "acme" / "_" / "mono@handbook").exists()
     assert "../../../../acme/_/mono@orders/gitops/sandbox" in (out / "clusters" / "sandbox" / "flux" / "apps" / "kustomization.yaml").read_text()
     assert res["solo"].status == "deployed" and not res["solo"].apps and (out / "acme" / "_" / "solo").is_dir()
+    # not in use: the folder stops deploying, the other one leaves its disabled component out
+    proj = next(c["project"] for c in mono_res.components if c["application"] == "apps/orders")
+    n_before = len(apps["apps/orders"]["components"])
+    o.disabled_parts = {"_/mono": {"apps/billing": ["*"], "apps/orders": [proj]}}
+    res = {r.repo: r for r in run_org(o, log=lambda *a, **k: None)}
+    apps = {x["folder"]: x for x in res["mono"].apps}
+    assert apps["apps/billing"]["status"] == "disabled" and not (out / "acme" / "_" / "mono@billing").exists()
+    assert len(apps["apps/orders"]["components"]) == n_before - 1
+    assert proj not in {c["project"] for c in res["mono"].components} and "1 not in use" in res["mono"].reason
+    o.disabled_parts = None
     # back to one application: the per-folder folders go, the hint says what it looks like
     o.splits = None
     res = {r.repo: r for r in run_org(o, log=lambda *a, **k: None)}

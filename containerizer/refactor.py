@@ -3184,7 +3184,9 @@ def handler(job: dict) -> dict:
     ends = None if pl.get("rebuild") else heavy_window(job)     # a rebuild makes no LLM call and starts no chain
     run_pl = heavy_payload(pl, ends) if ends else pl
     try:
-        result = run_order(run_pl, work, progress=progress, name=name)
+        from .disabledparts import for_order, leaving_out
+        with leaving_out(for_order(job.get("_connect"), pl)):
+            result = run_order(run_pl, work, progress=progress, name=name)
         _stop_if_cancelled()                # cancelled while it verified: nothing deployed, no next order
         if pl.get("goal") == "rating-a":
             # a patched copy that rates A and verifies runs in the sandbox in place of the scan's output (variant.py)

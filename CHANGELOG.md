@@ -8,6 +8,15 @@ yourself: a tag push starts the release too). Each release publishes the applian
 release (X.Y.Z, Z > 0) must not change the OS image (`appliance/`, `monitoring/`) since X.Y.0: appliances install
 it as an app update, without an OS upgrade. OS changes go into a minor or major release.
 
+## 0.54.12 (2026-12-02)
+
+- **New: components and applications not in use.** A repository's page (*Admin → Repositories*) has **Not in use**: tick
+  a component that is still in Git but not used any more, such as the Windows client of an application that moved to
+  the web, and from the next scan it counts in neither the rating nor the score, and is not built, deployed or given
+  to Make it A. In a repository with one application per folder, whole applications can be ticked too: they are not
+  assessed, leave the sandbox at the next scan, and their results are hidden at once. Unticking brings them back;
+  the change history records it.
+
 ## 0.54.11 (2026-11-30)
 
 - **New: product anchors on the front page.** Each product's heading has an id named after the product, so a link

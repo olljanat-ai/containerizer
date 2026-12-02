@@ -468,7 +468,9 @@ def deploy(connect, key, payload: dict, job: int, result: dict, work: Path, name
     before = {x["component"]: x for x in _doc(out.root / rel).get("components") or []
               if isinstance(x, dict) and x.get("component")}
     progress("deploying: building and running the components that did not change")
-    a, keep = _assessed(src, name, result, work / "deploy-verify", before, changed_files(result, payload))
+    from .disabledparts import for_order, leaving_out
+    with leaving_out(for_order(connect, payload)):
+        a, keep = _assessed(src, name, result, work / "deploy-verify", before, changed_files(result, payload))
     a.repo.name = app                       # the application's namespace, image paths, hosts and IdP clients
     ns = app_ns(app)
     progress("deploying: building the images and writing the GitOps files")
@@ -715,7 +717,9 @@ def migrate(connect, key, job: int, payload: dict, result: dict, work: Path, als
     images = {c.get("component"): c for c in was.get("components") or [] if c.get("image")}
     if not images:
         raise Skip("its folder records no image")
-    a = assess(src)
+    from .disabledparts import for_order, leaving_out
+    with leaving_out(for_order(connect, payload)):
+        a = assess(src)
     a.verification = [{"component": n, "status": c.get("verification") if c.get("verification") in OK_VERIFY else "ok"}
                       for n, c in images.items()]
     rel, app = app_folder(out.root, scan["Organization"], repo["ProjectName"], repo["Name"], repo.get("AppName"), payload)

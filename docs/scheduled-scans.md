@@ -403,7 +403,25 @@ automatically: it changes the applications' identities in the results, so an adm
 ![A repository that looks like 33 applications: the note, and the pattern filled in](images/admin-repository-split-hint.png#only-light)
 ![A repository that looks like 33 applications: the note, and the pattern filled in](images/admin-repository-split-hint-dark.png#only-dark)
 
-The command line does the same with `containerizer org ... --split '<project>/<repository>=<pattern>'`
+### Not in use
+
+A repository often still holds what nobody uses any more: an old application folder, or the Windows client of an
+application that moved to the web. **Not in use** on the repository's page lists what the latest scan found:
+
+- **a component** (also when the whole repository is one application): it counts in neither the rating nor the
+  score, and is not built, deployed or given to Make it A, from the next scan. Library code that components in use
+  share is still assessed with them. When the sandbox runs a Make it A patch that includes the component, the next
+  scan replaces the patch with its own output: order Make it A again.
+- **an application** (one per folder): it is not assessed and leaves the sandbox at the next scan; its results are
+  hidden at once. The other applications keep their names, which an `!` pattern does not always do. Ticking every
+  component of an application disables the application.
+
+Untick to bring it back at the next scan. The change history records who changed it.
+
+![Not in use: the applications of a repository and their components, the Windows client ticked](images/admin-repository-not-in-use.png#only-light){ .cz-shot }
+![Not in use: the applications of a repository and their components, the Windows client ticked](images/admin-repository-not-in-use-dark.png#only-dark){ .cz-shot }
+
+The command line splits a repository with `containerizer org ... --split '<project>/<repository>=<pattern>'`
 (GitHub has no projects: `_/<repository>`).
 
 ## Automatic skips

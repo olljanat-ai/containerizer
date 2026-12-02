@@ -1245,6 +1245,18 @@ def migrate_repo(src: Path, o, res, app: str, rel: str, dest: Path, gen: Path, r
     llm = bool(getattr(o, "llm_heavy", False))
     with usage_scope(feature=FEATURE):
         plan = plan_migration(src, app, dockerfiles, llm=llm, model=o.model, log=log)
+    from .disabledparts import current
+    sources = [sv.source for sv in plan.services]       # of every container: a component keeps its project path when
+                                                        # another one fails or is disabled
+    if off := current():            # not in use (an administrator's setting): neither migrated nor reported
+        found = bool(plan.services or plan.excluded)
+        plan.services = [sv for sv in plan.services if not {sv.name, project_path(sv, sources)} & off]
+        plan.excluded = [x for x in plan.excluded if x.get("component") not in off]
+        if found and not plan.services and not plan.excluded:
+            res.status, res.reason = "no-a-components", "every container is marked not in use by an administrator"
+            if dest.exists():
+                shutil.rmtree(dest)
+            return res
     if not plan.services and not plan.excluded:
         if not plan.descriptors:
             return None
@@ -1398,7 +1410,6 @@ def migrate_repo(src: Path, o, res, app: str, rel: str, dest: Path, gen: Path, r
         (gen / FIXES_FILE).write_text(json.dumps({k: v for k, v in earlier.items() if k in comp_docs}, indent=2) + "\n")
 
     comps_out = []
-    sources = [sv.source for sv in keep]
     for sv in keep:
         cn = k8s_name(sv.name)
         ref, local, _ = images[cn]

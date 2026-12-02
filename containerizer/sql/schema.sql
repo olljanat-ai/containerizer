@@ -740,6 +740,11 @@ GO
 IF COL_LENGTH(N'[${schema}].OrgRepository', N'SplitPath') IS NULL
 ALTER TABLE [${schema}].OrgRepository ADD SplitPath nvarchar(200) NULL;
 GO
+-- 68: what of the repository is not in use any more (disabledparts.py), set by an administrator: JSON, application folder
+-- ("." for the whole repository) -> ["*"] (the whole folder) or the project paths of its disabled components.
+IF COL_LENGTH(N'[${schema}].OrgRepository', N'DisabledParts') IS NULL
+ALTER TABLE [${schema}].OrgRepository ADD DisabledParts nvarchar(max) NULL;
+GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_OrgRepository_Url' AND object_id = OBJECT_ID(N'[${schema}].OrgRepository'))
 CREATE INDEX IX_OrgRepository_Url ON [${schema}].OrgRepository (RepositoryUrl) INCLUDE (AdminState, RemovedAt, ScanId, ProjectName);
 GO
@@ -797,6 +802,16 @@ LEFT JOIN [${schema}].OrgProject p ON p.ScanId = r.ScanId AND p.Name = r.Project
 WHERE r.RemovedAt IS NULL AND r.RepositoryUrl IS NOT NULL
   AND (r.AdminState = N'disabled' OR p.AdminState = N'disabled');
 GO
+-- Applications that are a disabled folder of a repository split into applications (68): hidden in the same way.
+CREATE OR ALTER VIEW [${schema}].vDisabledApplication AS
+SELECT DISTINCT a.ApplicationId
+FROM [${schema}].OrgRepository r
+JOIN [${schema}].Application a ON a.RepositoryUrl = r.RepositoryUrl
+CROSS APPLY OPENJSON(CASE WHEN ISJSON(r.DisabledParts) = 1 THEN r.DisabledParts END) f
+CROSS APPLY OPENJSON(CASE WHEN f.type = 4 THEN f.value END) c
+WHERE r.RemovedAt IS NULL AND r.SplitPath IS NOT NULL AND c.value = N'*'
+  AND f.[key] COLLATE DATABASE_DEFAULT = a.SourcePath COLLATE DATABASE_DEFAULT;
+GO
 
 -- Latest assessment of every application, with its product and business unit ("(not assigned)" when
 -- nobody has mapped it yet). This is what the web UI reads. Applications people hid (Retired) and the
@@ -818,7 +833,8 @@ JOIN [${schema}].Rating r ON r.Rating = x.Rating
 LEFT JOIN [${schema}].Product p ON p.ProductId = a.ProductId
 LEFT JOIN [${schema}].BusinessUnit bu ON bu.BusinessUnitId = p.BusinessUnitId
 WHERE a.Retired = 0
-  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledRepositoryUrl h WHERE h.RepositoryUrl = a.RepositoryUrl);
+  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledRepositoryUrl h WHERE h.RepositoryUrl = a.RepositoryUrl)
+  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledApplication h WHERE h.ApplicationId = a.ApplicationId);
 GO
 
 CREATE OR ALTER VIEW [${schema}].vComponentLatest AS
@@ -856,7 +872,8 @@ OUTER APPLY (SELECT COUNT(DISTINCT CASE WHEN x.Severity = 'blocker' THEN x.RuleI
              FROM [${schema}].Finding x
              WHERE x.AssessmentId = aa.AssessmentId AND x.Severity IN ('blocker', 'rewrite')) f
 WHERE a.Retired = 0
-  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledRepositoryUrl h WHERE h.RepositoryUrl = a.RepositoryUrl);
+  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledRepositoryUrl h WHERE h.RepositoryUrl = a.RepositoryUrl)
+  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledApplication h WHERE h.ApplicationId = a.ApplicationId);
 GO
 
 CREATE OR ALTER VIEW [${schema}].vComponentMigrationLatest AS
@@ -890,7 +907,8 @@ FROM (SELECT s.*, MAX(s.CheckedAt) OVER (PARTITION BY s.ApplicationId) AS LastCh
 JOIN [${schema}].Application a ON a.ApplicationId = x.ApplicationId
 LEFT JOIN [${schema}].Component c ON c.ComponentId = x.ComponentId
 WHERE x.CheckedAt = x.LastCheck AND x.n = 1 AND a.Retired = 0
-  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledRepositoryUrl h WHERE h.RepositoryUrl = a.RepositoryUrl);
+  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledRepositoryUrl h WHERE h.RepositoryUrl = a.RepositoryUrl)
+  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledApplication h WHERE h.ApplicationId = a.ApplicationId);
 GO
 
 -- Applications nobody has mapped to a product yet, and products without a business unit.
@@ -898,6 +916,7 @@ CREATE OR ALTER VIEW [${schema}].vUnmapped AS
 SELECT N'Application' AS Kind, a.ApplicationId AS Id, COALESCE(a.DisplayName, a.Name) AS Name, a.RepositoryUrl AS Detail
 FROM [${schema}].Application a WHERE a.ProductId IS NULL AND a.Retired = 0
   AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledRepositoryUrl h WHERE h.RepositoryUrl = a.RepositoryUrl)
+  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledApplication h WHERE h.ApplicationId = a.ApplicationId)
 UNION ALL
 SELECT N'Product', p.ProductId, p.Name, NULL FROM [${schema}].Product p WHERE p.BusinessUnitId IS NULL;
 GO
@@ -2518,7 +2537,8 @@ OUTER APPLY (
     SELECT NULL, NULL, NULL, NULL, NULL
 ) d
 WHERE a.Retired = 0
-  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledRepositoryUrl h WHERE h.RepositoryUrl = a.RepositoryUrl);
+  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledRepositoryUrl h WHERE h.RepositoryUrl = a.RepositoryUrl)
+  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledApplication h WHERE h.ApplicationId = a.ApplicationId);
 GO
 GRANT SELECT ON [${schema}].vSandboxDeploy TO [${schema}_reader];
 GO
@@ -3232,20 +3252,20 @@ BEGIN
                     CASE WHEN d.ProjectName = N'_' THEN d.Name ELSE d.ProjectName + N'/' + d.Name END),
            CASE WHEN d.RepositoryId IS NULL THEN N'insert' WHEN i.RepositoryId IS NULL THEN N'delete' ELSE N'update' END,
            CASE WHEN d.RepositoryId IS NOT NULL THEN (SELECT COALESCE(d.AdminState, N'automatic') AS Setting, d.AdminNote AS Note,
-                COALESCE(d.SplitPath, N'whole repository') AS Applications, d.SecretFilesPath AS SecretFiles, d.SkipReason AS Skipped, d.Hidden AS Hidden, d.IgnoreDockerfiles AS IgnoreDockerfiles, CAST(CASE WHEN d.RemovedAt IS NULL THEN 0 ELSE 1 END AS bit) AS Removed,
+                COALESCE(d.SplitPath, N'whole repository') AS Applications, d.SecretFilesPath AS SecretFiles, d.SkipReason AS Skipped, d.Hidden AS Hidden, d.IgnoreDockerfiles AS IgnoreDockerfiles, d.DisabledParts AS NotInUse, CAST(CASE WHEN d.RemovedAt IS NULL THEN 0 ELSE 1 END AS bit) AS Removed,
                 (SELECT s.Name FROM [${schema}].OrgScan s WHERE s.ScanId = d.ScanId) AS OrgScan
                 FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES) END,
            CASE WHEN i.RepositoryId IS NOT NULL THEN (SELECT COALESCE(i.AdminState, N'automatic') AS Setting, i.AdminNote AS Note,
-                COALESCE(i.SplitPath, N'whole repository') AS Applications, i.SecretFilesPath AS SecretFiles, i.SkipReason AS Skipped, i.Hidden AS Hidden, i.IgnoreDockerfiles AS IgnoreDockerfiles, CAST(CASE WHEN i.RemovedAt IS NULL THEN 0 ELSE 1 END AS bit) AS Removed,
+                COALESCE(i.SplitPath, N'whole repository') AS Applications, i.SecretFilesPath AS SecretFiles, i.SkipReason AS Skipped, i.Hidden AS Hidden, i.IgnoreDockerfiles AS IgnoreDockerfiles, i.DisabledParts AS NotInUse, CAST(CASE WHEN i.RemovedAt IS NULL THEN 0 ELSE 1 END AS bit) AS Removed,
                 (SELECT s.Name FROM [${schema}].OrgScan s WHERE s.ScanId = i.ScanId) AS OrgScan
                 FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES) END
     FROM inserted i FULL OUTER JOIN deleted d ON d.RepositoryId = i.RepositoryId
     CROSS JOIN [${schema}].fnAuditWho() w
     WHERE d.RepositoryId IS NULL OR i.RepositoryId IS NULL
        OR EXISTS (SELECT i.AdminState, i.AdminNote, i.SkipStatus, i.SkipReason, CASE WHEN i.RemovedAt IS NULL THEN 0 ELSE 1 END,
-                         i.ProjectName, i.Name, i.SplitPath, i.SecretFilesPath, i.Hidden, i.IgnoreDockerfiles
+                         i.ProjectName, i.Name, i.SplitPath, i.SecretFilesPath, i.Hidden, i.IgnoreDockerfiles, i.DisabledParts
                   EXCEPT SELECT d.AdminState, d.AdminNote, d.SkipStatus, d.SkipReason, CASE WHEN d.RemovedAt IS NULL THEN 0 ELSE 1 END,
-                         d.ProjectName, d.Name, d.SplitPath, d.SecretFilesPath, d.Hidden, d.IgnoreDockerfiles);
+                         d.ProjectName, d.Name, d.SplitPath, d.SecretFilesPath, d.Hidden, d.IgnoreDockerfiles, d.DisabledParts);
 END;
 GO
 GRANT UPDATE ON [${schema}].OrgRepository (IgnoreDockerfiles) TO [${schema}_admin];
@@ -3344,7 +3364,7 @@ CREATE OR ALTER VIEW [${schema}].vOrgRepository AS
 SELECT r.RepositoryId, r.ScanId, r.ProjectName, r.Name, r.ExternalId, r.CloneUrl, r.WebUrl, r.RepositoryUrl,
        r.DefaultBranch, r.AppName, r.LastActivityAt, r.FirstSeenAt, r.FirstRunId, r.LastSeenAt, r.RemovedAt,
        r.AdminState, r.AdminNote, r.SkipStatus, r.SkipReason, r.LastStatus, r.LastReason, r.LastCommit, r.LastCommitAt,
-       r.LastRating, r.LastScannedAt, r.LastRunId, r.LastSeconds, r.LastDetail, r.Enabled, r.SplitPath, r.SecretFilesPath, r.Hidden, r.IgnoreDockerfiles,
+       r.LastRating, r.LastScannedAt, r.LastRunId, r.LastSeconds, r.LastDetail, r.Enabled, r.SplitPath, r.SecretFilesPath, r.Hidden, r.IgnoreDockerfiles, r.DisabledParts,
        p.ProjectId, p.AdminState AS ProjectState, p.AdminNote AS ProjectNote,
        COALESCE(r.LastCommitAt, r.LastActivityAt) AS LatestCommitAt,
        CAST(CASE WHEN r.RemovedAt IS NULL AND r.Enabled = 1 AND p.AdminState IS NULL THEN 1 ELSE 0 END AS bit) AS Active,
@@ -3377,7 +3397,8 @@ OUTER APPLY (SELECT COUNT(DISTINCT CASE WHEN x.Severity = 'blocker' THEN x.RuleI
              FROM [${schema}].Finding x
              WHERE x.AssessmentId = aa.AssessmentId AND x.Severity IN ('blocker', 'rewrite')) f
 WHERE a.Retired = 0
-  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledRepositoryUrl h WHERE h.RepositoryUrl = a.RepositoryUrl);
+  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledRepositoryUrl h WHERE h.RepositoryUrl = a.RepositoryUrl)
+  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledApplication h WHERE h.ApplicationId = a.ApplicationId);
 GO
 IF NOT EXISTS (SELECT 1 FROM [${schema}].SchemaVersion WHERE Version = 58) INSERT [${schema}].SchemaVersion (Version) VALUES (58);
 
@@ -3498,7 +3519,8 @@ JOIN [${schema}].Application a ON a.ApplicationId = i.ApplicationId
 LEFT JOIN [${schema}].Product p ON p.ProductId = a.ProductId
 LEFT JOIN [${schema}].BusinessUnit bu ON bu.BusinessUnitId = p.BusinessUnitId
 WHERE a.Retired = 0
-  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledRepositoryUrl h WHERE h.RepositoryUrl = a.RepositoryUrl);
+  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledRepositoryUrl h WHERE h.RepositoryUrl = a.RepositoryUrl)
+  AND NOT EXISTS (SELECT 1 FROM [${schema}].vDisabledApplication h WHERE h.ApplicationId = a.ApplicationId);
 GO
 GRANT SELECT, INSERT, UPDATE ON [${schema}].InventoryItem TO [${schema}_writer];
 GRANT SELECT ON [${schema}].vInventory TO [${schema}_reader];
@@ -3712,4 +3734,11 @@ GO
 GRANT SELECT, INSERT, UPDATE ON [${schema}].FailureClass TO [${schema}_admin];
 GO
 IF NOT EXISTS (SELECT 1 FROM [${schema}].SchemaVersion WHERE Version = 67) INSERT [${schema}].SchemaVersion (Version) VALUES (67);
+GO
+
+-- 68: OrgRepository.DisabledParts and vDisabledApplication (above, next to SplitPath and vDisabledRepositoryUrl)
+GRANT UPDATE ON [${schema}].OrgRepository (DisabledParts) TO [${schema}_admin];
+GRANT SELECT ON [${schema}].ComponentAssessment (AssessmentId, ComponentId, Role) TO [${schema}_admin];
+GO
+IF NOT EXISTS (SELECT 1 FROM [${schema}].SchemaVersion WHERE Version = 68) INSERT [${schema}].SchemaVersion (Version) VALUES (68);
 GO
