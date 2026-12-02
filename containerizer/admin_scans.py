@@ -1232,8 +1232,8 @@ def list_projects(adm, conn, s, a, q: dict, flash: str) -> Response:
     show = show if show in PROJECT_SHOW else "all"
     scan = _q(q, "scan")
     scan_id = int(scan) if re.fullmatch(r"\d{1,9}", scan) else None
-    order = ("CASE WHEN LatestCommitAt IS NULL THEN 1 ELSE 0 END, LatestCommitAt DESC, s.Name, p.Name"
-             if _q(q, "sort") == "commit" else "s.Name, p.Name")
+    order = ("CASE WHEN x.LatestCommitAt IS NULL THEN 1 ELSE 0 END, x.LatestCommitAt DESC, x.ScanName, x.Name"
+             if _q(q, "sort") == "commit" else "x.ScanName, x.Name")
     cur = conn.cursor(as_dict=True)
     cur.execute("SELECT ScanId, Name FROM cz.OrgScan ORDER BY Name")
     scans = cur.fetchall()
@@ -1241,8 +1241,9 @@ def list_projects(adm, conn, s, a, q: dict, flash: str) -> Response:
     if scan_id is not None:
         where.append("p.ScanId = %s")
         params.append(scan_id)
-    cur.execute(f"SELECT TOP (2000) p.*, s.Name AS ScanName, {PROJECT_STATS} FROM cz.OrgProject p "
-                f"JOIN cz.OrgScan s ON s.ScanId = p.ScanId WHERE {' AND '.join(where)} ORDER BY {order}",
+    # A derived table: ORDER BY cannot use a select alias (LatestCommitAt) inside an expression.
+    cur.execute(f"SELECT TOP (2000) x.* FROM (SELECT p.*, s.Name AS ScanName, {PROJECT_STATS} FROM cz.OrgProject p "
+                f"JOIN cz.OrgScan s ON s.ScanId = p.ScanId WHERE {' AND '.join(where)}) x ORDER BY {order}",
                 tuple(params) or None)
     projects = cur.fetchall()
     base = {"scan": scan_id} if scan_id is not None else {}

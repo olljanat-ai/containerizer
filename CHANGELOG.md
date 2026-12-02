@@ -8,6 +8,11 @@ yourself: a tag push starts the release too). Each release publishes the applian
 release (X.Y.Z, Z > 0) must not change the OS image (`appliance/`, `monitoring/`) since X.Y.0: appliances install
 it as an app update, without an OS upgrade. OS changes go into a minor or major release.
 
+## 0.54.13 (2026-12-02)
+
+- **Fixed: the projects list sorted by latest commit.** *Admin → Repositories → Projects → Latest commit first* showed an
+  error page.
+
 ## 0.54.12 (2026-12-02)
 
 - **New: components and applications not in use.** A repository's page (*Admin → Repositories*) has **Not in use**: tick
