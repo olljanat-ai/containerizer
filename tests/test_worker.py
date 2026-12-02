@@ -817,7 +817,9 @@ def test_discovery_then_full_scan_with_disabled_projects(tmp_path, monkeypatch):
         assert "Latest commit first" not in body and "Sort by name" in body
         assert body.index(">api<") < body.index(">web<") and "old-app" not in body
         body = b.follow(f"/admin/repositories/projects?scan={scan_id}&show=active&sort=commit")[2]
-        assert "Legacy" not in body
+        assert "Select Billing'" in body and "Legacy" not in body, body
+        body = b.follow(f"/admin/repositories/projects?scan={scan_id}&sort=commit")[2]
+        assert re.findall(r"name='project' value='\d+' aria-label='Select ([^']+)'", body) == ["Billing", "Legacy"], body
         body = b.follow(f"/admin/repositories/projects?scan={scan_id}")[2]
         projects = dict((n, int(i)) for i, n in re.findall(r"name='project' value='(\d+)' aria-label='Select ([^']+)'", body))
         assert set(projects) == {"Billing", "Legacy"} and "2026-10-20 08:00 UTC" in body
