@@ -188,6 +188,7 @@ class SqlRepoStore:
         self.new_enabled = new_enabled
         self.splits: dict[str, str] = {}        # key -> OrgRepository.SplitPath (one application per folder)
         self.files_mounts: dict[str, str] = {}  # key -> OrgRepository.SecretFilesPath (files from the secret store)
+        self.disabled_parts: dict[str, dict] = {}  # key -> OrgRepository.DisabledParts (disabledparts.py)
         self.ignore_dockerfiles: set[str] = set()  # keys whose Dockerfiles are for tools (OrgRepository.IgnoreDockerfiles)
         self.new: list[str] = []
         self.repos: list = []
@@ -229,7 +230,7 @@ class SqlRepoStore:
             raise
         cur = self.conn.cursor(as_dict=True)
         cur.execute("SELECT RepositoryId, ProjectName, Name, ExternalId, AdminState, SplitPath, SecretFilesPath, "
-                    "IgnoreDockerfiles FROM cz.OrgRepository WHERE ScanId = %s", (self.scan_id,))
+                    "IgnoreDockerfiles, DisabledParts FROM cz.OrgRepository WHERE ScanId = %s", (self.scan_id,))
         rows = cur.fetchall()
         by_name = {(r["ProjectName"], r["Name"]): r for r in rows}
         by_id = {r["ExternalId"]: r for r in rows if r["ExternalId"]}
@@ -252,6 +253,9 @@ class SqlRepoStore:
                         self.splits[r.key] = row["SplitPath"]
                     if row.get("SecretFilesPath"):
                         self.files_mounts[r.key] = row["SecretFilesPath"]
+                    if row.get("DisabledParts"):
+                        from .disabledparts import parse
+                        self.disabled_parts[r.key] = parse(row["DisabledParts"])
                     if row.get("IgnoreDockerfiles"):
                         self.ignore_dockerfiles.add(r.key)
                 else:

@@ -415,11 +415,15 @@ def assess(path: str | Path, rules: list[Rule] | None = None, repo: Repo | None 
     rules = rules if rules is not None else load_rules()
     repo = repo or scan(path)
     finding_rules = [r for r in rules if r.phase == "finding"]
+    from .disabledparts import current
+    disabled = current()
     comps: dict[Path, Component] = {}
     for p in repo.projects:
         role, rid = classify_role(repo, p, rules)
         if role == "console" and hosts_web_via_library(repo, p):
             role, rid = "web", "role-web-hosted-library"
+        if p.rel in disabled and role not in NON_DEPLOYABLE:
+            role, rid = "tool", ""                  # an administrator's setting: not in use (disabledparts.py)
         c = Component(project=p, role=role, role_rule=rid)
         ctx = Context(repo, p, role)
         for r in finding_rules:

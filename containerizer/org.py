@@ -120,6 +120,8 @@ class OrgOptions:
                                         # secret store (OrgRepository.SecretFilesPath; generate.files_plan)
     ignore_dockerfiles: set | None = None  # project/repository whose Dockerfiles are for development tools only: assessed
                                         # and generated as without them (the worker: OrgRepository.IgnoreDockerfiles)
+    disabled_parts: dict | None = None  # project/repository -> {application folder: components not in use}
+                                        # (disabledparts.py; the worker: OrgRepository.DisabledParts)
     splits: dict | None = None          # project/repository -> folder pattern ("apps/*"): one application per
                                         # folder (the worker: OrgRepository.SplitPath from the state's sync)
     parallel: int = 1                   # repositories processed at the same time, each in its own process (1..MAX_PARALLEL * MAX_OVERSUBSCRIBE)
@@ -523,6 +525,9 @@ def kept_patch(dest: Path, res: "RepoResult") -> "RepoResult | None":
     from .variant import _same_commit
     if not _same_commit(str(m.get("commit") or ""), res.commit):
         return None
+    from .disabledparts import current
+    if any(c.get("project") in current() for c in doc.get("components") or []):
+        return None                 # it deploys a component disabled since: the scan's output replaces it
     res.status, res.path = "deployed", str(doc.get("path") or "")
     res.components, res.excluded = list(doc.get("components") or []), list(doc.get("excluded") or [])
     res.lab_services = doc.get("lab_services") or {}
@@ -1409,6 +1414,8 @@ def combine_split(res: RepoResult, subs: list, pattern: str) -> RepoResult:
     statuses = [s.status for _, s in subs]
     n = {k: sum(1 for x in statuses if x == k) for k in ("deployed", "no-a-components", "error")}
     skipped = sum(1 for x in statuses if x.startswith("skipped-"))
+    off = statuses.count("disabled")                # folders an administrator disabled (disabledparts.py)
+    used = [x for x in statuses if x != "disabled"]
     if n["deployed"]:
         res.status = "deployed"
     elif n["no-a-components"]:
@@ -1416,13 +1423,15 @@ def combine_split(res: RepoResult, subs: list, pattern: str) -> RepoResult:
     elif (only := [x for x in statuses if x in ("moved", SANDBOX_OFF)]) and not n["error"]:
         res.status = only[0]                    # assessed only: moved to its own repository, or its sandbox off
     elif skipped and not n["error"]:
-        res.status = statuses[0] if len(set(statuses)) == 1 else "skipped-no-app"
+        res.status = used[0] if len(set(used)) == 1 else "skipped-no-app"
+    elif off and not used:
+        res.status = "disabled"
     else:
         res.status = "error"
     rated = [s.rating for _, s in subs if s.rating in order]
     res.rating = min(rated, key=order.index) if rated else ""
     res.reason = (f"{len(subs)} applications ({pattern}): {n['deployed']} deployed, {n['no-a-components']} not rated A, "
-                  f"{skipped} skipped, {n['error']} failed")
+                  f"{skipped} skipped, {n['error']} failed" + (f", {off} not in use" if off else ""))
     res.path = ""
     return res
 
@@ -1467,6 +1476,7 @@ def _process_repo(r: SourceRepo, prov, o: OrgOptions, app: str, out: Output, wor
                      web_url=r.web_url, clone_url=r.clone_url, branch=r.default_branch, app=app,
                      processed_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     hooks = o.hooks
+    parts = (o.disabled_parts or {}).get(r.key) or {}
 
     def stop(status: str, reason: str) -> RepoResult:
         res.status, res.reason = status, reason
@@ -1486,7 +1496,10 @@ def _process_repo(r: SourceRepo, prov, o: OrgOptions, app: str, out: Output, wor
         """assess_one, with its LLM calls tagged with the application (its SourceKey: llmusage.py)."""
         from .ai import usage_scope
         from .sqlstore import source_info
-        with usage_scope(source_key=source_info(path, name)["key"]):
+        from .disabledparts import components_of, leaving_out
+        info = source_info(path, name)
+        folder = path.relative_to(src).as_posix()
+        with usage_scope(source_key=info["key"]), leaving_out(components_of(parts, folder)):
             return assess_one(path, name, trel, tdest, tres, rename)
 
     def assess_one(path: Path, name: str, trel: str, tdest: Path, tres: RepoResult, rename: bool) -> RepoResult:
@@ -1651,6 +1664,7 @@ def _process_repo(r: SourceRepo, prov, o: OrgOptions, app: str, out: Output, wor
             except OSError:
                 res.split_hint = {}
             return assess_tree(src, app, rel, dest, res, rename=False)
+        from .disabledparts import folder_off
         folders = split_folders(src, split)
         if not folders:
             res.reason = (f"no folder matches {split!r} (Applications in this repository, Admin -> Repositories): "
@@ -1666,6 +1680,13 @@ def _process_repo(r: SourceRepo, prov, o: OrgOptions, app: str, out: Output, wor
             sres = RepoResult(provider=r.provider, org=o.org, project=r.project, repo=r.name, status="error",
                               web_url=r.web_url, clone_url=r.clone_url, branch=r.default_branch, app=sub_app,
                               processed_at=res.processed_at, commit=res.commit, last_commit=res.last_commit)
+            if folder_off(parts, f):                           # not in use: not assessed, stops deploying
+                sres.status, sres.reason = "disabled", "not in use (disabled by an administrator)"
+                sdest = out.root / sub_rel
+                if sdest.exists() and not moved_to(sdest):
+                    shutil.rmtree(sdest)
+                subs.append((f, sres))
+                continue
             try:
                 sub = assess_tree(src / f, sub_app, sub_rel, out.root / sub_rel, sres, rename=True)
             except Exception as e:                             # one application must not stop the others
@@ -2015,6 +2036,7 @@ def run_org(o: OrgOptions, log=print) -> list[RepoResult]:
     splits = {**(o.splits or {}), **(getattr(o.state, "splits", None) or {})}
     o.files_mounts = {**(o.files_mounts or {}), **(getattr(o.state, "files_mounts", None) or {})} or None
     o.ignore_dockerfiles = set(o.ignore_dockerfiles or ()) | set(getattr(o.state, "ignore_dockerfiles", None) or ()) or None
+    o.disabled_parts = {**(o.disabled_parts or {}), **(getattr(o.state, "disabled_parts", None) or {})} or None
     if o.state:
         chosen = {r.key for r in repos}
         for r in listed:

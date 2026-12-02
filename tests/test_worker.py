@@ -2,6 +2,7 @@
 SQL Server (CONTAINERIZER_TEST_SQL): an administrator adds a scan and presses Run now, the worker runs
 it, skipped repositories show as disabled with the reason, enable/disable is honoured and audited, new
 and removed repositories are detected, and the metrics follow."""
+import html
 import json
 import os
 import re
@@ -1005,6 +1006,45 @@ def test_discovery_then_full_scan_with_disabled_projects(tmp_path, monkeypatch):
         assert "no folder matches &#x27;services/*&#x27;" in body or "no folder matches 'services/*'" in body, body
         b.follow(f"/admin/repositories/{api_id}", {"csrf": csrf, "Setting": "auto", "Note": "", "SplitMode": "whole"})
         assert "value='whole' checked" in b.follow(f"/admin/repositories/{api_id}")[2]
+
+        # not in use: a component of the whole repository (audited), every component of it, and whole application folders
+        csrf2 = {"csrf": csrf, "Setting": "auto", "Note": ""}
+        body = b.follow(f"/admin/repositories/{api_id}")[2]
+        boxes = [html.unescape(x) for x in re.findall(r"name='NotInUse' value='([^']+)'", body)]
+        assert boxes and all(json.loads(x)[0] == "." for x in boxes), body
+        body = b.follow(f"/admin/repositories/{api_id}", {**csrf2, "NotInUseForm": "whole", "NotInUse": boxes})[2]
+        assert "disable the repository instead" in body
+        c2 = sqlstore.connect(cs, sa_pw)
+        try:
+            cur = c2.cursor()
+            cur.execute("UPDATE cz.OrgRepository SET DisabledParts = %s WHERE RepositoryId = %s",
+                        (json.dumps({".": [json.loads(boxes[0])[1], "gone/Gone.csproj"]}), api_id))
+            c2.commit()
+            body = b.follow(f"/admin/repositories/{api_id}")[2]
+            assert "gone/Gone.csproj" in body
+            body = b.follow(f"/admin/repositories/{api_id}", {**csrf2, "NotInUseForm": "whole",
+                                                              "NotInUse": ['[".", "gone/Gone.csproj"]', '["x", "y"]']})[2]
+            assert "Saved." in body and "gone/Gone.csproj" in b.follow("/admin/audit?table=OrgRepository")[2]
+            cur.execute("SELECT DisabledParts FROM cz.OrgRepository WHERE RepositoryId = %s", (api_id,))
+            assert json.loads(cur.fetchone()[0]) == {".": ["gone/Gone.csproj"]}
+            # a disabled application folder: its results are hidden at once, and come back
+            cur.execute("SELECT ApplicationId, SourcePath FROM cz.Application WHERE ApplicationId = %s", (visible()[0]["api"],))
+            aid, was = cur.fetchone()
+            cur.execute("UPDATE cz.Application SET SourcePath = N'services/x' WHERE ApplicationId = %s", (aid,))
+            cur.execute("UPDATE cz.OrgRepository SET SplitPath = N'services/*', LastDetail = %s, DisabledParts = NULL "
+                        "WHERE RepositoryId = %s", (json.dumps({"apps": [{"folder": "services/x"}]}), api_id))
+            c2.commit()
+            assert "api" in visible()[0]
+            body = b.follow(f"/admin/repositories/{api_id}", {**csrf2, "NotInUseForm": "split",
+                                                              "NotInUse": '["services/x", "*"]'})[2]
+            assert "Saved." in body and "api" not in visible()[0]
+            b.follow(f"/admin/repositories/{api_id}", {**csrf2, "NotInUseForm": "split"})
+            assert "api" in visible()[0]
+            cur.execute("UPDATE cz.Application SET SourcePath = %s WHERE ApplicationId = %s", (was, aid))
+            cur.execute("UPDATE cz.OrgRepository SET SplitPath = NULL WHERE RepositoryId = %s", (api_id,))
+            c2.commit()
+        finally:
+            c2.close()
 
         # files from the secret store: a folder of the repository's components, validated, audited, read by the scans
         s, _, body = b.follow(f"/admin/repositories/{api_id}", {"csrf": csrf, "Setting": "auto", "Note": "",

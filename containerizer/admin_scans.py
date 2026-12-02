@@ -962,6 +962,7 @@ def edit_repo(adm, conn, s, a, ident: int, flash: str) -> Response:
         f"<label class='check'><input type='radio' name='SplitMode' value='{k}'{' checked' if (k == 'split') == bool(split) else ''}> "
         f"{t}</label>" for k, t in (("whole", "The whole repository is one application"),
                                     ("split", "One application per folder matching the pattern below")))
+    parts_form = _parts_section(_known_parts(conn, r, detail), bool(split))
     form = (f"<form method='post' action='/admin/repositories/{ident}' class='edit'>{adm._csrf(s)}{opts}"
             f"<label for='Note'>Note <span class='muted'>(why; shown in the list)</span></label>"
             f"<input id='Note' name='Note' maxlength='400' value='{e(r['AdminNote'] or '')}'>"
@@ -974,6 +975,7 @@ def edit_repo(adm, conn, s, a, ident: int, flash: str) -> Response:
             f"is assessed and deployed as its own application, with its own rating, results page and sandbox namespace. "
             f"The applications assessed as the whole repository before stay in the history (hide them on the "
             f"application page). The next scan of the repository uses it.</p>"
+            f"{parts_form}"
             f"<h3 id='files'>Files from the secret store</h3>"
             f"<label class='check'><input type='checkbox' name='FilesOn' value='1'{' checked' if r.get('SecretFilesPath') else ''}> "
             f"Mount each component's files read-only</label>"
@@ -1021,6 +1023,97 @@ def edit_repo(adm, conn, s, a, ident: int, flash: str) -> Response:
         body = (f"<form method='post' action='/admin/repositories/{ident}/scan' class='inline'>{adm._csrf(s)}"
                 f"<button title='A full scan of this repository now, outside the schedule'>Scan now</button></form>" + body)
     return Response(200, adm._shell(s, a, _repo_name(r), "repositories", body, flash))
+
+
+def _known_parts(conn, r: dict, detail: dict) -> dict[str, dict]:
+    """What "Not in use" lists: application folder ("." for the whole repository) -> {"off": the folder is disabled,
+    "components": {project path: {"name", "role", "off"}}}. The components are those of the folder's latest assessment
+    and the disabled ones, which that no longer has."""
+    from .disabledparts import ALL, folder_key, parse
+    off = parse(r.get("DisabledParts"))
+    split = bool(r.get("SplitPath"))
+    folders = [str(x["folder"]) for x in detail.get("apps") or [] if x.get("folder")] if split else ["."]
+    folders += [f for f in off if f not in folders and (f != ".") == split]
+    out = {f: {"off": ALL in off.get(f, ()), "components": {}} for f in sorted(folders)}
+    names: dict = {}
+    if r.get("RepositoryUrl") and out:
+        cur = conn.cursor(as_dict=True)
+        cur.execute("SELECT a.SourcePath, c.Name, c.ProjectPath, ca.Role FROM cz.Application a "
+                    "CROSS APPLY (SELECT TOP (1) x.AssessmentId FROM cz.ApplicationAssessment x WHERE "
+                    "x.ApplicationId = a.ApplicationId ORDER BY x.AssessedAt DESC, x.AssessmentId DESC) l "
+                    "JOIN cz.ComponentAssessment ca ON ca.AssessmentId = l.AssessmentId "
+                    "JOIN cz.Component c ON c.ComponentId = ca.ComponentId WHERE a.RepositoryUrl = %s "
+                    "ORDER BY c.Name", (r["RepositoryUrl"],))
+        for x in cur.fetchall():
+            if (f := folder_key(x["SourcePath"])) in out:
+                out[f]["components"][x["ProjectPath"]] = {"name": x["Name"], "role": x["Role"] or "", "off": False}
+        cur.execute("SELECT a.SourcePath, c.Name, c.ProjectPath FROM cz.Application a JOIN cz.Component c ON "
+                    "c.ApplicationId = a.ApplicationId WHERE a.RepositoryUrl = %s", (r["RepositoryUrl"],))
+        names = {(folder_key(x["SourcePath"]), x["ProjectPath"]): x["Name"] for x in cur.fetchall()}
+    for f, d in out.items():
+        for p in off.get(f, ()):
+            if p != ALL:
+                c = d["components"].setdefault(p, {"name": names.get((f, p), p), "role": ""})
+                c["off"] = True
+    return out
+
+
+def _parts_section(known: dict[str, dict], split: bool) -> str:
+    import json
+
+    def box(value: list, on: bool, text: str) -> str:
+        return (f"<label class='check'><input type='checkbox' name='NotInUse' value='{e(json.dumps(value, ensure_ascii=False))}'"
+                f"{' checked' if on else ''}> {text}</label>")
+    rows = ""
+    for f, d in known.items():
+        comps = "".join("<div>" + box([f, p], c["off"], f"{e(c['name'])} <span class='muted small'>"
+                                      f"{e(c['role'] + ' · ' if c['role'] else '')}{e(p)}</span>") + "</div>"
+                        for p, c in d["components"].items())
+        head = f"<td>{box([f, '*'], d['off'], f'<code>{e(f)}</code>')}</td>" if split else ""
+        rows += f"<tr>{head}<td>{comps or chr(8212)}</td></tr>" if split or comps else ""
+    if not rows:
+        return ""
+    return (f"<h3 id='not-in-use'>Not in use</h3><input type='hidden' name='NotInUseForm' value='{'split' if split else 'whole'}'>"
+            f"<p class='muted small'>Tick what is in Git but not used any more, such as the Windows client of an application "
+            f"that moved to the web. A component not in use counts in neither the rating nor the score, and is not built, "
+            f"deployed or given to Make it A (from the next scan)."
+            + (" An application not in use is not assessed, leaves the sandbox at the next scan, and its results are hidden "
+               "at once." if split else "") + "</p>"
+            f"<table><thead><tr>{'<th>Application</th>' if split else ''}<th>Components</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table>")
+
+
+def _not_in_use(conn, ident: int, form: dict) -> tuple[str | None, str]:
+    """(OrgRepository.DisabledParts from the form, an error). The boxes of the other mode (split or whole) stay as they
+    are; an application folder whose every component is ticked is disabled itself."""
+    import json
+    from .disabledparts import ALL, dump, parse
+    cur = conn.cursor(as_dict=True)
+    cur.execute("SELECT RepositoryUrl, SplitPath, DisabledParts, LastDetail FROM cz.OrgRepository WHERE RepositoryId = %s",
+                (ident,))
+    r = cur.fetchone() or {}
+    split = form["NotInUseForm"][0] == "split"
+    if split != bool(r.get("SplitPath")):
+        return r.get("DisabledParts"), ""                   # the page was opened before the mode changed
+    try:
+        detail = json.loads(r.get("LastDetail") or "{}")
+    except ValueError:
+        detail = {}
+    known = _known_parts(conn, r, detail)
+    parts = {f: v for f, v in parse(r.get("DisabledParts")).items() if f not in known}
+    for raw in form.get("NotInUse", []):
+        try:
+            f, p = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        if f in known and (p in known[f]["components"] or (p == ALL and split)):
+            parts.setdefault(f, []).append(p)
+    for f, d in known.items():
+        if d["components"] and set(d["components"]) <= set(parts.get(f, ())):
+            if not split:
+                return None, "Every component is ticked as not in use: disable the repository instead."
+            parts[f].append(ALL)
+    return dump(parts), ""
 
 
 def _lab_section(lab: dict) -> str:
@@ -1094,6 +1187,12 @@ def save_repo(conn, ident: int, form: dict) -> Response:
     if "DockerfilesForm" in form:                            # the form has it; the list's bulk actions do not
         sets += ", IgnoreDockerfiles = %s"
         params.append(1 if form.get("IgnoreDockerfiles", [""])[0] == "1" else 0)
+    if "NotInUseForm" in form:                               # the form has it; the list's bulk actions do not
+        parts, error = _not_in_use(conn, ident, form)
+        if error:
+            return _back(f"/admin/repositories/{ident}", error)
+        sets += ", DisabledParts = %s"
+        params.append(parts)
     cur = conn.cursor()
     cur.execute(f"UPDATE cz.OrgRepository SET {sets} WHERE RepositoryId = %s", (*params, ident))
     n = cur.rowcount
